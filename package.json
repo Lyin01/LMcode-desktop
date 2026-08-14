@@ -24,8 +24,8 @@
     "typecheck:test": "tsc --noEmit -p tsconfig.test.json"
   },
   "dependencies": {
-    "@lmcode-cli/lmcode-sdk": "^0.7.3",
-    "@lmcode/memory": "^0.7.3",
+    "@lmcode-cli/lmcode-sdk": "file:../lmcode-cli/packages/node-sdk",
+    "@lmcode/memory": "file:../lmcode-cli/packages/memory",
     "@radix-ui/react-dialog": "^1.1.0",
     "@radix-ui/react-dropdown-menu": "^2.1.0",
     "@radix-ui/react-scroll-area": "^1.2.0",
