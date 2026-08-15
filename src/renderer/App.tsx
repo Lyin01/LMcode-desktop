@@ -539,6 +539,7 @@ export default function App() {
           onClose={() => setShowSettings(false)}
           theme={theme}
           onThemeChange={setTheme}
+          onOpenExtensions={handleOpenExtensions}
         />
       </ErrorBoundary>
       <ErrorBoundary name="记忆库">
