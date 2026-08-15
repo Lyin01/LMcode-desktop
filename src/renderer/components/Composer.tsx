@@ -745,7 +745,7 @@ export function Composer({
         </div>
       )}
 
-      <div className="rounded-[20px] border border-[var(--lm-border-strong)] bg-[var(--lm-bg-surface)] shadow-[var(--lm-shadow-soft)] transition-colors focus-within:border-[var(--lm-accent)]">
+      <div className="rounded-[20px] border border-[var(--lm-border-strong)] bg-[var(--lm-bg-surface)] shadow-[var(--lm-shadow-soft)] transition-colors focus-within:border-[var(--lm-text-muted)] focus-within:shadow-[var(--lm-shadow-composer)]">
         {attachments.length > 0 && (
           <div className="px-3 pt-3">
             <AttachmentStrip attachments={attachments} onRemove={removeAttachment} />

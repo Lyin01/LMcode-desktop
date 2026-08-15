@@ -221,18 +221,23 @@ export function Sidebar({
   return (
     <aside
       className={cn(
-        'flex h-full shrink-0 flex-col overflow-hidden bg-[var(--lm-bg-sidebar)] transition-[width] duration-200 ease-out',
-        open ? 'w-[264px]' : 'w-0',
+        'flex h-full shrink-0 flex-col overflow-hidden border-r border-[var(--lm-border)] bg-[var(--lm-bg-sidebar)] transition-[width] duration-200 ease-out',
+        open ? 'w-72' : 'w-0',
       )}
     >
-      <div className="flex h-full w-[264px] flex-col">
+      <div className="flex h-full w-72 flex-col">
         {/* Header */}
         <div className="flex items-center justify-between px-3 pb-2 pt-3.5">
-          <div className="flex items-center gap-2 pl-1">
-            <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--lm-accent)] text-[12px] font-bold text-[var(--lm-accent-fg)]">
+          <div className="flex min-w-0 items-center gap-2.5 pl-0.5">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-gradient-to-tr from-[#4176E6] to-[#679EFE] text-[12px] font-bold text-white shadow-xs">
               L
             </div>
-            <span className="text-[15px] font-semibold tracking-tight">LMCODE</span>
+            <div className="min-w-0 leading-tight">
+              <div className="truncate text-[13px] font-bold tracking-tight">LMCODE</div>
+              <div className="text-[9px] font-medium uppercase tracking-[0.12em] text-[var(--lm-text-muted)]">
+                Enterprise Agent
+              </div>
+            </div>
           </div>
           <button
             onClick={onToggle}
@@ -250,7 +255,7 @@ export function Sidebar({
         <div className="flex gap-1.5 px-3 pb-2 pt-1">
           <button
             onClick={() => void createSession(currentWorkDir)}
-            className="flex min-w-0 flex-1 items-center gap-2 rounded-lg bg-[var(--lm-accent)] px-3 py-2 text-[13px] font-medium text-[var(--lm-accent-fg)] shadow-[var(--lm-shadow-soft)] transition-colors hover:bg-[var(--lm-accent-hover)]"
+            className="flex min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--lm-accent)] px-3 py-2 text-[12.5px] font-medium text-[var(--lm-accent-fg)] transition-colors hover:bg-[var(--lm-accent-hover)]"
           >
             <Plus size={16} />
             <span>{currentWorkDir ? '新建对话' : '打开项目'}</span>

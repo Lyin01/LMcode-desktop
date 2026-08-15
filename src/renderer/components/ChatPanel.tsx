@@ -1,4 +1,5 @@
 import { useSessionStore } from '@/stores/session-store'
+import { GitBranch } from 'lucide-react'
 import { MessageList } from '@/components/MessageList'
 import { Composer } from '@/components/Composer'
 import { ProjectPicker } from '@/components/ProjectPicker'
@@ -47,19 +48,16 @@ export function ChatPanel({
   if (isEmpty) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-6">
-        <div className="w-full max-w-2xl pb-10">
+        <div className="w-full max-w-[720px] pb-10">
           <div className="mb-7 flex flex-col items-center gap-3 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--lm-accent-soft)] text-2xl font-bold text-[var(--lm-accent-text)]">
-              L
+            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-tr from-[#4176E6] to-[#679EFE] text-white shadow-[0_8px_24px_rgba(65,118,230,0.3)]">
+              <GitBranch size={22} className="animate-pulse" />
             </div>
-            <h2
-              className="text-3xl font-normal tracking-tight text-[var(--lm-text-primary)]"
-              style={{ fontFamily: 'var(--lm-font-serif)' }}
-            >
+            <h2 className="text-[26px] font-semibold leading-tight tracking-tight text-[var(--lm-text-primary)]">
               {greeting()}，今天想做点什么？
             </h2>
-            <p className="text-[13px] text-[var(--lm-text-muted)]">
-              LMCODE · AI Agent 桌面客户端
+            <p className="mt-2 max-w-md text-[13px] leading-relaxed text-[var(--lm-text-muted)]">
+              LMCODE · 智能体 AI Agent
             </p>
           </div>
           <div className="mb-2 flex">

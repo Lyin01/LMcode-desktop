@@ -1,6 +1,6 @@
 import type { Message } from '@/types'
 import { memo, useState, type MouseEvent, type ReactNode } from 'react'
-import { AlertTriangle, Copy, Check, FileText } from 'lucide-react'
+import { AlertTriangle, Copy, Check, FileText, GitBranch } from 'lucide-react'
 import { ThinkingBlock } from '@/components/ThinkingBlock'
 import { ToolCallBlock } from '@/components/ToolCallBlock'
 import { AttachmentStrip } from '@/components/AttachmentStrip'
@@ -151,8 +151,8 @@ export const MessageItem = memo(function MessageItem({ message }: MessageItemPro
 
   return (
     <div className="group relative flex animate-fade-in gap-3">
-      <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--lm-accent-soft)] text-[12px] font-bold text-[var(--lm-accent-text)]">
-        L
+      <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-gradient-to-tr from-[#4176E6] to-[#679EFE] text-white shadow-xs">
+        <GitBranch size={14} />
       </div>
 
       <div className="min-w-0 flex-1">
