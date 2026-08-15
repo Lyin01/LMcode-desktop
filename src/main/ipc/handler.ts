@@ -21,6 +21,8 @@ import type {
 } from '@lmcode-cli/lmcode-sdk'
 import { randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
+import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type {
   ApprovalRequestPayload,
   InteractionSettledPayload,
@@ -836,6 +838,51 @@ export function registerAllHandlers(
 
   secureInvoke('lmcode:getHomeDir', (): string => {
     return harness.homeDir
+  })
+
+  // ── Open files / links (renderer 点击对话中的输出文件) ──────────
+
+  /**
+   * 用系统默认程序打开本地文件或目录（对话里点击输出文件）。
+   * 只接受绝对路径或 file:// 链接；返回 '' 表示成功，否则返回错误信息。
+   */
+  secureInvoke('lmcode:openPath', async (_event, input: unknown): Promise<string> => {
+    const raw = typeof input === 'string' ? input.trim() : ''
+    if (raw.length === 0) return '路径为空'
+    if (raw.includes('\0')) return '路径无效'
+
+    let target = raw
+    if (raw.startsWith('file://')) {
+      try {
+        target = fileURLToPath(raw)
+      } catch {
+        return '无效的 file:// 链接'
+      }
+    }
+    if (!path.isAbsolute(target)) return '仅支持打开绝对路径'
+
+    const error = await shell.openPath(target)
+    return error || ''
+  })
+
+  /**
+   * 用系统浏览器打开 https 外链（与导航安全策略一致：仅 https、无凭证）。
+   */
+  secureInvoke('lmcode:openExternal', async (_event, url: unknown): Promise<void> => {
+    if (typeof url !== 'string' || url.length === 0) return
+    let parsed: URL
+    try {
+      parsed = new URL(url)
+    } catch {
+      return
+    }
+    const safe =
+      parsed.protocol === 'https:' &&
+      parsed.hostname.length > 0 &&
+      parsed.username.length === 0 &&
+      parsed.password.length === 0
+    if (!safe) return
+    await shell.openExternal(url).catch(() => {})
   })
 
   // ── Approval / Question responses ──────────────────────────────

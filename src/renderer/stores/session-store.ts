@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import type {
   Message,
+  MessageSegment,
   PendingInteraction,
   QueuedUserMessage,
   SessionInfo,
@@ -91,6 +92,7 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
         timestamp: Date.now(),
         thinkingState: 'streaming',
         toolCalls: [],
+        segments: [],
       }
       return { messages: [...msgs, msg], isStreaming: true, streamStatus: null }
     }
@@ -99,7 +101,19 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
       const ev = event as AssistantDeltaEvent
       return {
         ...slice,
-        messages: patchLastAssistant(msgs, (m) => ({ ...m, content: m.content + ev.delta })),
+        messages: patchLastAssistant(msgs, (m) => {
+          // Append to the trailing text segment if there is one; otherwise the
+          // model resumed speaking after a tool step, so open a new text
+          // segment. `content` keeps accumulating as before — copy / search
+          // rely on the flattened string.
+          const segments = m.segments ?? []
+          const last = segments.at(-1)
+          const nextSegments: MessageSegment[] =
+            last?.kind === 'text'
+              ? [...segments.slice(0, -1), { ...last, content: last.content + ev.delta }]
+              : [...segments, { kind: 'text', id: nextMsgId(), content: ev.delta }]
+          return { ...m, content: m.content + ev.delta, segments: nextSegments }
+        }),
         streamStatus: null,
       }
     }
@@ -130,6 +144,9 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
         messages: patchLastAssistant(msgs, (m) => ({
           ...m,
           toolCalls: [...(m.toolCalls ?? []), toolCall],
+          // Mark the position of this tool call in the ordered segment list
+          // so the UI renders text and tool steps interleaved by arrival.
+          segments: [...(m.segments ?? []), { kind: 'tool', toolCallId: ev.toolCallId }],
         })),
       }
     }

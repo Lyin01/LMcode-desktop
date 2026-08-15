@@ -19,10 +19,22 @@ export interface Message {
   thinking?: string
   thinkingState?: 'streaming' | 'complete' | 'hidden'
   toolCalls?: ToolCallInfo[]
+  /**
+   * 流式回合内按事件到达顺序排列的渲染片段（text / tool 交错）。
+   * 由 session-store reducer 在 `assistant.delta` / `tool.call.started`
+   * 时维护；MessageItem 有它时按序渲染，否则回退到旧的
+   * thinking → toolCalls → content 顺序（历史消息等无顺序信息的场景）。
+   */
+  segments?: MessageSegment[]
   /** Visual flavor for system notices: an error (red) or a neutral notice. */
   variant?: 'error' | 'notice'
   attachments?: readonly UserAttachment[]
 }
+
+/** 一条 assistant 消息内的有序渲染片段，text 与工具调用按真实发生顺序交错。 */
+export type MessageSegment =
+  | { readonly kind: 'text'; readonly id: string; readonly content: string }
+  | { readonly kind: 'tool'; readonly toolCallId: string }
 
 export interface UserAttachment {
   readonly id: string

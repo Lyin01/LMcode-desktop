@@ -172,6 +172,14 @@ const lmcodeAPI = {
   ): Promise<FileAttachmentPreview> =>
     ipcRenderer.invoke('lmcode:readInlineImageAttachment', name, dataUrl),
 
+  // 点击对话里的输出文件 / 链接：用系统默认程序打开本地路径，或把 https
+  // 外链交给系统浏览器。
+  openPath: (filePath: string): Promise<string> =>
+    ipcRenderer.invoke('lmcode:openPath', filePath),
+
+  openExternal: (url: string): Promise<void> =>
+    ipcRenderer.invoke('lmcode:openExternal', url),
+
   // ── Git review ─────────────────────────────────────────────────
 
   getGitSnapshot: (sessionId: string) =>

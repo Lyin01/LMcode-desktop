@@ -202,6 +202,12 @@ interface LmcodeAPI {
     dataUrl: string,
   ) => Promise<FileAttachmentPreview>
 
+  /** 用系统默认程序打开本地文件/目录（绝对路径或 file://）。成功返回 ''，失败返回错误信息。 */
+  openPath: (filePath: string) => Promise<string>
+
+  /** 用系统浏览器打开 https 外链。 */
+  openExternal: (url: string) => Promise<void>
+
   // Git review
   getGitSnapshot: (sessionId: string) => Promise<GitRepositorySnapshot>
 

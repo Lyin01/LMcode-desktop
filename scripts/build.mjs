@@ -12,14 +12,14 @@ const VENDOR_DIR = resolve(ROOT, 'out/vendor')
 function resolveVendorPackage(spec, name, relDist, relAssets) {
   const monoMap = {
     '@lmcode-cli/lmcode-sdk': {
-      pkg: resolve(ROOT, '../../packages/node-sdk/package.json'),
-      dist: resolve(ROOT, '../../packages/node-sdk/dist/index.mjs'),
-      assets: resolve(ROOT, '../../packages/node-sdk/dist/assets'),
+      pkg: resolve(ROOT, '../../lmcode-desktop-source/packages/node-sdk/package.json'),
+      dist: resolve(ROOT, '../../lmcode-desktop-source/packages/node-sdk/dist/index.mjs'),
+      assets: resolve(ROOT, '../../lmcode-desktop-source/packages/node-sdk/dist/assets'),
     },
     '@lmcode/memory': {
-      pkg: resolve(ROOT, '../../packages/memory/package.json'),
-      dist: resolve(ROOT, '../../packages/memory/dist/index.mjs'),
-      assets: resolve(ROOT, '../../packages/memory/dist/assets'),
+      pkg: resolve(ROOT, '../../lmcode-desktop-source/packages/memory/package.json'),
+      dist: resolve(ROOT, '../../lmcode-desktop-source/packages/memory/dist/index.mjs'),
+      assets: resolve(ROOT, '../../lmcode-desktop-source/packages/memory/dist/assets'),
     },
   }
   if (monoMap[spec] && existsSync(monoMap[spec].dist)) {
@@ -53,7 +53,7 @@ function resolvePlaywrightCoreRoot() {
     return realpathSync(dirname(localRequire.resolve('playwright-core/package.json')))
   } catch {
     try {
-      const sdkPkg = resolve(ROOT, '../../packages/node-sdk/package.json')
+      const sdkPkg = resolve(ROOT, '../../lmcode-desktop-source/packages/node-sdk/package.json')
       const nodeSdkRequire = createRequire(sdkPkg)
       return realpathSync(dirname(nodeSdkRequire.resolve('playwright-core/package.json')))
     } catch (e) {
