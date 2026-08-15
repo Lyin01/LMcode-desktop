@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/stores/session-store'
+import { useConfigStore } from '@/stores/config-store'
 import type { ThemePref } from '@/lib/theme'
 import { THINKING_OPTIONS, type ThinkingEffort } from '@/lib/thinking'
 
@@ -61,6 +62,11 @@ export function SettingsPanel({
   const sessionThinkingLevel = useSessionStore((s) => s.thinkingLevel)
   const sessionPermission = useSessionStore((s) => s.permission)
   const setThinkingPreference = useSessionStore((s) => s.setThinkingPreference)
+  const config = useConfigStore((s) => s.config)
+  const updateConfig = useConfigStore((s) => s.updateConfig)
+
+  const providerIds = Object.keys(config?.providers ?? {})
+  const currentProvider = config?.defaultProvider ?? ''
 
   const [tab, setTab] = useState<SettingsTab>('general')
   const [permission, setPermission] = useState('manual')
@@ -119,6 +125,21 @@ export function SettingsPanel({
       setSaving(null)
     }
   }
+
+  const handleProviderChange = useCallback(
+    async (value: string) => {
+      if (!value) return
+      setSaving('provider')
+      try {
+        await updateConfig({ defaultProvider: value })
+      } catch (err) {
+        console.error('Failed to update provider:', err)
+      } finally {
+        setSaving(null)
+      }
+    },
+    [updateConfig],
+  )
 
   const handlePermissionChange = async (value: string) => {
     setPermission(value)
@@ -267,6 +288,29 @@ export function SettingsPanel({
 
             {tab === 'model' && (
               <div>
+                <SectionRow
+                  label="提供商"
+                  description="设置新会话默认使用的 AI 服务提供商"
+                >
+                  <select
+                    value={currentProvider}
+                    disabled={saving === 'provider'}
+                    onChange={(e) => void handleProviderChange(e.target.value)}
+                    className={cn(selectClass, 'w-[180px]')}
+                  >
+                    <option value="" disabled>
+                      未设置默认提供商
+                    </option>
+                    {providerIds.map((id) => (
+                      <option key={id} value={id}>
+                        {id}
+                      </option>
+                    ))}
+                  </select>
+                </SectionRow>
+
+                <Divider />
+
                 <SectionRow
                   label="思考深度"
                   description="控制模型在回答前的推理强度"

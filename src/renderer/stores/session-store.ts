@@ -138,6 +138,7 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
         toolName: ev.name,
         args: JSON.stringify(ev.args, null, 2),
         status: 'running',
+        startedAt: Date.now(),
       }
       return {
         ...slice,
@@ -187,6 +188,7 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
                     ? {
                         ...tc,
                         status: ev.isError ? ('failed' as const) : ('completed' as const),
+                        endedAt: Date.now(),
                         result:
                           typeof ev.output === 'string'
                             ? ev.output

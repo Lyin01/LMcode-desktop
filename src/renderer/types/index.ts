@@ -53,6 +53,8 @@ export interface ToolCallInfo {
   status: 'pending' | 'running' | 'completed' | 'failed'
   result?: string
   progress?: string
+  startedAt?: number
+  endedAt?: number
 }
 
 export interface TokenUsageSummary {
