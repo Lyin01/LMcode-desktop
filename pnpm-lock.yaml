@@ -12,11 +12,11 @@ importers:
   .:
     dependencies:
       '@lmcode-cli/lmcode-sdk':
-        specifier: file:../../lmcode-desktop-source/packages/node-sdk
-        version: file:../../lmcode-desktop-source/packages/node-sdk
+        specifier: file:../lmcode-cli/packages/node-sdk
+        version: file:../lmcode-cli/packages/node-sdk
       '@lmcode/memory':
-        specifier: file:../../lmcode-desktop-source/packages/memory
-        version: file:../../lmcode-desktop-source/packages/memory
+        specifier: file:../lmcode-cli/packages/memory
+        version: file:../lmcode-cli/packages/memory
       '@radix-ui/react-dialog':
         specifier: ^1.1.0
         version: 1.1.23(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
@@ -515,11 +515,11 @@ packages:
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
 
-  '@lmcode-cli/lmcode-sdk@file:../../lmcode-desktop-source/packages/node-sdk':
-    resolution: {directory: ../../lmcode-desktop-source/packages/node-sdk, type: directory}
+  '@lmcode-cli/lmcode-sdk@file:../lmcode-cli/packages/node-sdk':
+    resolution: {directory: ../lmcode-cli/packages/node-sdk, type: directory}
 
-  '@lmcode/memory@file:../../lmcode-desktop-source/packages/memory':
-    resolution: {directory: ../../lmcode-desktop-source/packages/memory, type: directory}
+  '@lmcode/memory@file:../lmcode-cli/packages/memory':
+    resolution: {directory: ../lmcode-cli/packages/memory, type: directory}
 
   '@malept/cross-spawn-promise@2.0.0':
     resolution: {integrity: sha512-1DpKU0Z5ThltBwjNySMC14g0CkbyhCaz9FkhxqNsZI6uAPJXFS8cMXlBKo26FJ8ZuW6S9GCMcR9IO5k2X5/9Fg==}
@@ -3579,7 +3579,7 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.5.5
 
-  '@lmcode-cli/lmcode-sdk@file:../../lmcode-desktop-source/packages/node-sdk':
+  '@lmcode-cli/lmcode-sdk@file:../lmcode-cli/packages/node-sdk':
     dependencies:
       '@antfu/utils': 9.3.0
       smol-toml: 1.8.0
@@ -3588,7 +3588,7 @@ snapshots:
     optionalDependencies:
       playwright-core: 1.62.1
 
-  '@lmcode/memory@file:../../lmcode-desktop-source/packages/memory':
+  '@lmcode/memory@file:../lmcode-cli/packages/memory':
     dependencies:
       pathe: 2.0.3
     optionalDependencies:

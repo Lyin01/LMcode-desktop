@@ -16,8 +16,8 @@
     "types": ["node"],
     "paths": {
       "@/*": ["./src/renderer/*"],
-      "@lmcode-cli/lmcode-sdk": ["../../lmcode-desktop-source/packages/node-sdk/dist/index.d.mts"],
-      "@lmcode/memory": ["../../lmcode-desktop-source/packages/memory/dist/index.d.mts"]
+      "@lmcode-cli/lmcode-sdk": ["../lmcode-cli/packages/node-sdk/dist/index.d.mts"],
+      "@lmcode/memory": ["../lmcode-cli/packages/memory/dist/index.d.mts"]
     }
   },
   "include": [

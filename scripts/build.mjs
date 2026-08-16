@@ -6,20 +6,21 @@ import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 
 const ROOT = resolve(import.meta.dirname, '..')
+const CORE_ROOT = resolve(ROOT, '../lmcode-cli')
 const OUT_MAIN_DIR = resolve(ROOT, 'out/main')
 const OUT_PRELOAD_DIR = resolve(ROOT, 'out/preload')
 const VENDOR_DIR = resolve(ROOT, 'out/vendor')
 function resolveVendorPackage(spec, name, relDist, relAssets) {
   const monoMap = {
     '@lmcode-cli/lmcode-sdk': {
-      pkg: resolve(ROOT, '../../lmcode-desktop-source/packages/node-sdk/package.json'),
-      dist: resolve(ROOT, '../../lmcode-desktop-source/packages/node-sdk/dist/index.mjs'),
-      assets: resolve(ROOT, '../../lmcode-desktop-source/packages/node-sdk/dist/assets'),
+      pkg: resolve(CORE_ROOT, 'packages/node-sdk/package.json'),
+      dist: resolve(CORE_ROOT, 'packages/node-sdk/dist/index.mjs'),
+      assets: resolve(CORE_ROOT, 'packages/node-sdk/dist/assets'),
     },
     '@lmcode/memory': {
-      pkg: resolve(ROOT, '../../lmcode-desktop-source/packages/memory/package.json'),
-      dist: resolve(ROOT, '../../lmcode-desktop-source/packages/memory/dist/index.mjs'),
-      assets: resolve(ROOT, '../../lmcode-desktop-source/packages/memory/dist/assets'),
+      pkg: resolve(CORE_ROOT, 'packages/memory/package.json'),
+      dist: resolve(CORE_ROOT, 'packages/memory/dist/index.mjs'),
+      assets: resolve(CORE_ROOT, 'packages/memory/dist/assets'),
     },
   }
   if (monoMap[spec] && existsSync(monoMap[spec].dist)) {
@@ -53,7 +54,7 @@ function resolvePlaywrightCoreRoot() {
     return realpathSync(dirname(localRequire.resolve('playwright-core/package.json')))
   } catch {
     try {
-      const sdkPkg = resolve(ROOT, '../../lmcode-desktop-source/packages/node-sdk/package.json')
+      const sdkPkg = resolve(CORE_ROOT, 'packages/node-sdk/package.json')
       const nodeSdkRequire = createRequire(sdkPkg)
       return realpathSync(dirname(nodeSdkRequire.resolve('playwright-core/package.json')))
     } catch (e) {
