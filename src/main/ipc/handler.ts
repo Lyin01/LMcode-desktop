@@ -85,6 +85,8 @@ import {
   worktreeHandoffArgsSchema,
 } from '../../shared/ipc-schemas.js'
 import type { ZodType } from 'zod'
+import { fetchOpenCodeGoUsage } from '../opencode-go-usage.js'
+import type { OpenCodeGoUsageSnapshot } from '../../shared/opencode-go.js'
 
 interface SessionEntry {
   session: Session
@@ -663,6 +665,13 @@ export function registerAllHandlers(
   secureInvoke('lmcode:setConfig', async (_event, patch: LmcodeConfigPatch): Promise<LmcodeConfig> => {
     return harness.setConfig(patch)
   })
+
+  secureInvoke(
+    'lmcode:getOpenCodeGoUsage',
+    async (): Promise<OpenCodeGoUsageSnapshot | null> => {
+      return fetchOpenCodeGoUsage(await harness.getConfig())
+    },
+  )
 
   // ── File operations ─────────────────────────────────────────────
 

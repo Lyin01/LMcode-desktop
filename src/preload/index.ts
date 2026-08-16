@@ -13,6 +13,7 @@ import type {
   QuestionResponsePayload,
   SessionEventPayload,
 } from '../shared/ipc-types.js'
+import type { OpenCodeGoUsageSnapshot } from '../shared/opencode-go.js'
 import type { TerminalOutputPayload } from '../shared/terminal-types.js'
 import type {
   DesktopPromptRequest,
@@ -155,6 +156,9 @@ const lmcodeAPI = {
   getConfig: () => ipcRenderer.invoke('lmcode:getConfig'),
 
   setConfig: (patch: LmcodeConfigPatch) => ipcRenderer.invoke('lmcode:setConfig', patch),
+
+  getOpenCodeGoUsage: (): Promise<OpenCodeGoUsageSnapshot | null> =>
+    ipcRenderer.invoke('lmcode:getOpenCodeGoUsage'),
 
   // ── File operations ─────────────────────────────────────────────
 

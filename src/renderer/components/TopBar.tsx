@@ -16,6 +16,7 @@ import { useTaskStore } from '@/stores/task-store'
 import { useSubagentStore } from '@/stores/subagent-store'
 import { resolveTheme, type ThemePref } from '@/lib/theme'
 import { evaluateContextPressure } from '@/lib/usage'
+import { OpenCodeGoUsage } from '@/components/OpenCodeGoUsage'
 
 interface TopBarProps {
   sidebarOpen: boolean
@@ -142,6 +143,8 @@ export function TopBar({
           </span>
         </div>
       )}
+
+      <OpenCodeGoUsage />
 
       <span className={cn('text-[12px] font-medium', permissionColor)} title="权限模式">
         {permissionLabel}

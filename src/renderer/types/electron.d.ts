@@ -14,6 +14,7 @@ import type {
   QuestionResponsePayload,
   SessionEventPayload,
 } from '../../shared/ipc-types'
+import type { OpenCodeGoUsageSnapshot } from '../../shared/opencode-go'
 import type {
   GitCommitResult,
   GitDiscardScope,
@@ -192,6 +193,8 @@ interface LmcodeAPI {
   getConfig: () => Promise<LmcodeConfig>
 
   setConfig: (patch: LmcodeConfigPatch) => Promise<LmcodeConfig>
+
+  getOpenCodeGoUsage: () => Promise<OpenCodeGoUsageSnapshot | null>
 
   // File operations
   getPathForFile: (file: File) => string
