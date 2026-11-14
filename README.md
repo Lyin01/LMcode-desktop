@@ -191,7 +191,7 @@ pnpm -C apps/lmcode-desktop run release
 
 - 发布目标固定为本仓库，与 CLI 发布线隔离，auto-updater 从这里取更新。
 - 中途失败可用 `pnpm -C apps/lmcode-desktop run release:complete` 幂等续跑，`--verify-only` 只做校验。
-- Release 正文默认取 `README.md` 中 `## <version>` 段落。
+- Release 正文默认取 monorepo 里 `apps/lmcode-desktop/README.md` 的 `## <version>` 段落，写成空段落会让发布直接失败。
 
 ## 架构
 
