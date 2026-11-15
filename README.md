@@ -16,14 +16,14 @@
 </p>
 
 <p align="center">
-  当前版本 <b>0.9.14</b>（2026-11-12）
+  当前版本 <b>0.9.15</b>（2026-11-15）
 </p>
 
 本仓库是桌面端的发布线：安装包、自动更新清单 `latest.yml`，以及桌面端源码快照。桌面端的开发在 monorepo [LMcode-cli](https://github.com/Lyin01/LMcode-cli) 的 `apps/lmcode-desktop` 中进行，源码以那里为准。
 
 ## 下载与安装
 
-1. 打开 [Releases](https://github.com/Lyin01/LMcode-desktop/releases/latest)，下载 `LMCODE-Setup-0.9.14.exe`。
+1. 打开 [Releases](https://github.com/Lyin01/LMcode-desktop/releases/latest)，下载 `LMCODE-Setup-0.9.15.exe`。
 2. 运行安装向导（NSIS）：可以修改安装目录，会创建桌面与开始菜单快捷方式，默认按用户安装、不需要管理员权限。
 3. 首次启动后进入 **设置 → 模型设置**，添加或选择模型服务、填写 API Key，再选默认模型与思考等级。
 
@@ -31,7 +31,18 @@
 - 自动更新：**帮助 → 检查更新…** 从本仓库的 latest release 读取版本；检查只拉取更新信息，下载与安装需要你另行确认，装完需重启应用。
 - 数据目录：Electron `userData`，Windows 下为 `%APPDATA%\@liumir\lmcode-desktop`（开发模式带 `-development` 后缀）。卸载应用不会清理该目录。
 
-## 本版（0.9.14）改了什么
+## 本版（0.9.15）改了什么
+
+界面按 Claude 桌面端（2026 现行版）重做。配色、字号、圆角来自逆向 Claude 5.11492.5.0 的 `app.asar`（它自己的 `--bg-000..500`、`--text-*`、`--border-300`、`--cds-radius-composer`），不是凭感觉调的。功能与 0.9.14 等价，只改呈现。
+
+- **配色**：暖纸底 `#FAF9F5` / 侧栏 `#F5F4EE` / hover `#EFEDE6` / active `#E5E2D9`，文字 `#141413` / `#3D3D3A` / `#6F6D66`，边框 `hsl(30 3.3% 11.8% / .15)`；深色 `#262624` / `#1F1E1D` / `#30302E`。强调色由蓝改为 `#D87754`，只用于状态与主操作。
+- **排版**：助手正文 15px / 1.72 行高 + 衬线字族（拉丁 Georgia，中文回落系统无衬线）；输入框 16px；面板标题 14px / 500；修复 markdown 列表符号被 preflight 清掉的问题。
+- **外壳**：52px 工具条 → 44px 极简 header，九个常驻按钮收进「更多」菜单；侧栏常驻展开、240–360px 可拖宽并持久化，行高 36 → 32px。
+- **会话流**：正文列 736px，用户消息为 16px 圆角暖色气泡，工具调用默认折叠成一行；输入卡 12px 圆角、34px 圆形发送键、上方渐隐。
+- **面板**：遮罩去掉模糊、改为 `rgba(20,20,19,.18)`；新增方向性抽屉投影；抽屉宽度 ≤ 45% 窗口时主列预留空间（正文重新居中，不再被裁切），超宽抽屉保持覆盖。
+- **验证工具**：`apps/lmcode-desktop/scripts/ui-audit/` 新增 CDP 审计与面板截图脚本。
+
+### 0.9.14
 
 在 0.9.13 的基础上修资源泄漏、长会话卡顿和记忆误删，并新增「清洗」面板。0.9.13 之后被撤回的 Rust 核心接入不在本版本内，桌面端仍运行在 TypeScript 核心上。
 
