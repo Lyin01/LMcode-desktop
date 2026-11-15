@@ -1,56 +1,214 @@
 import type { Message } from '@/types'
-import { memo, useState } from 'react'
-import { AlertTriangle, Copy, Check } from 'lucide-react'
+import { createContext, memo, useCallback, useContext, useState, type ReactNode } from 'react'
+import { AlertTriangle, Check, Copy, FileText, RotateCcw } from 'lucide-react'
 import { ThinkingBlock } from '@/components/ThinkingBlock'
-import { ToolCallBlock } from '@/components/ToolCallBlock'
+import { ToolCallList } from '@/components/ToolCallList'
+import { useFileContextMenu, openFileWithSystem } from '@/components/FileActionMenu'
+import {
+  resolveOpenTarget,
+  resolveHrefOpenTarget,
+  isSafeExternalHref,
+  markdownUrlTransform,
+} from '@/lib/open-target'
 import { AttachmentStrip } from '@/components/AttachmentStrip'
-import Markdown from 'react-markdown'
+import Markdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
 
-// Module-level constants: inline arrays would break React.memo's props
+// Module-level constants: inline arrays/objects would break React.memo's props
 // comparison on every render.
 const REMARK_PLUGINS = [remarkGfm]
 const REHYPE_PLUGINS = [rehypeHighlight]
+const OpenTargetBaseDirContext = createContext<string | undefined>(undefined)
+
+/** Recursively extract the plain text out of a rendered code element. */
+function extractCodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(extractCodeText).join('')
+  if (typeof node === 'object' && node !== null && 'props' in node) {
+    const props = (node as { props?: { children?: ReactNode } }).props
+    return extractCodeText(props?.children)
+  }
+  return ''
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    // Clipboard can be unavailable (e.g. permissions); fall back to the
+    // legacy execCommand path rather than failing silently.
+    try {
+      const textarea = document.createElement('textarea')
+      textarea.value = text
+      textarea.style.position = 'fixed'
+      textarea.style.opacity = '0'
+      document.body.appendChild(textarea)
+      textarea.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(textarea)
+      return ok
+    } catch {
+      return false
+    }
+  }
+}
+
+/** 代码块包裹：右上角复制按钮（模块级组件，避免破坏 memo 的比较）。 */
+const CodeBlockWithCopy = memo(function CodeBlockWithCopy({
+  children,
+}: {
+  readonly children?: ReactNode
+}) {
+  const [copied, setCopied] = useState(false)
+  const code = extractCodeText(children).replace(/\n$/, '')
+
+  const handleCopy = useCallback(async () => {
+    const ok = await copyText(code)
+    if (ok) {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1600)
+    }
+  }, [code])
+
+  return (
+    <div className="group/code relative">
+      <pre>{children}</pre>
+      <button
+        type="button"
+        onClick={handleCopy}
+        title="复制代码"
+        aria-label="复制代码"
+        className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-md bg-[var(--lm-bg-elevated)] text-[var(--lm-text-muted)] opacity-0 shadow-[var(--lm-shadow-soft)] transition-opacity hover:text-[var(--lm-text-primary)] group-hover/code:opacity-100"
+      >
+        {copied ? <Check size={12} /> : <Copy size={12} />}
+      </button>
+    </div>
+  )
+})
+
+const MARKDOWN_COMPONENTS: Components = { pre: CodeBlockWithCopy, a: MarkdownLink, code: MarkdownCode }
+
+/** 行内代码里的输出文件：反引号包裹的本地路径渲染成可点击 chip（左键打开、右键菜单）。 */
+const FileChip = memo(function FileChip({ target, children }: { target: string; children?: ReactNode }) {
+  const fileMenu = useFileContextMenu()
+  return (
+    <>
+      {fileMenu.menu}
+      <button
+        type="button"
+        title={`单击打开，右键资源管理器：${target}`}
+        aria-label={`打开文件 ${target}`}
+        onClick={() => void openFileWithSystem(target)}
+        onContextMenu={fileMenu.openFromEvent(target)}
+        className="inline-flex max-w-full items-baseline gap-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] px-1.5 py-0.5 transition-colors hover:border-[var(--lm-border-strong)] hover:bg-[var(--lm-bg-hover)]"
+      >
+        <FileText size={11} className="shrink-0 translate-y-px text-[var(--lm-text-muted)]" />
+        <span className="truncate">{children}</span>
+      </button>
+    </>
+  )
+})
+
+function MarkdownCode({ className, children }: { className?: string; children?: ReactNode }) {
+  const workDir = useContext(OpenTargetBaseDirContext)
+  const text = extractCodeText(children)
+  if (className !== undefined || text.endsWith('\n')) return <code className={className}>{children}</code>
+  const target = resolveOpenTarget(text, workDir)
+  if (target !== null) return <FileChip target={target}>{children}</FileChip>
+  return <code>{children}</code>
+}
+
+/** 对话里的链接：本地文件单击打开、右键资源管理器；https 交给系统浏览器。 */
+function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const workDir = useContext(OpenTargetBaseDirContext)
+  const fileMenu = useFileContextMenu()
+  const localTarget = href === undefined ? null : resolveHrefOpenTarget(href, workDir)
+
+  if (localTarget !== null) {
+    return (
+      <>
+        {fileMenu.menu}
+        <a
+          href={href}
+          title={`单击打开，右键更多：${localTarget}`}
+          onClick={(event) => {
+            event.preventDefault()
+            void openFileWithSystem(localTarget)
+          }}
+          onContextMenu={fileMenu.openFromEvent(localTarget)}
+        >
+          {children}
+        </a>
+      </>
+    )
+  }
+
+  const handle = href === undefined ? undefined : (event: React.MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault()
+    if (isSafeExternalHref(href)) {
+      void window.lmcodeAPI.openExternal(href).catch((error: unknown) => {
+        console.error('openExternal failed:', error)
+      })
+    }
+  }
+  return (
+    <a href={href} onClick={handle} target="_blank" rel="noreferrer">
+      {children}
+    </a>
+  )
+}
 
 interface MessageItemProps {
   message: Message
+  workDir?: string
+  /** 该消息正在流式增长（仅最后一条 assistant 消息为 true）。流式期间用纯文本渲染，结束后再解析 Markdown。 */
+  isStreaming?: boolean
+  /** 仅最后一条 assistant 消息提供：点击撤销上一轮并重发其前一条用户消息。 */
+  onRegenerate?: () => void
 }
 
 // memoized: during streaming only the last assistant message gets a new object
 // identity (see patchLastAssistant), so historical items bail out of the
 // expensive markdown + highlight.js re-render.
-export const MessageItem = memo(function MessageItem({ message }: MessageItemProps) {
+export const MessageItem = memo(function MessageItem({
+  message,
+  workDir,
+  isStreaming = false,
+  onRegenerate,
+}: MessageItemProps) {
   const { role } = message
   const [copied, setCopied] = useState(false)
 
-  const handleCopy = () => {
-    if (!message.content) return
-    void navigator.clipboard.writeText(message.content)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1500)
-  }
+  const handleCopyMessage = useCallback(async () => {
+    const ok = await copyText(message.content ?? '')
+    if (ok) {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1600)
+    }
+  }, [message.content])
 
   // ── User: right-aligned warm bubble ────────────────────────────────
   if (role === 'user') {
     return (
-      <div className="group relative flex animate-fade-in justify-end">
-        <div className="flex max-w-[82%] flex-col gap-2 rounded-[18px] bg-[var(--lm-bg-bubble)] px-3 py-2.5 text-[14px] leading-relaxed text-[var(--lm-text-primary)] shadow-sm">
+      <div data-ui="message" className="group flex animate-fade-in justify-end">
+        <div className="relative flex max-w-[82%] flex-col gap-2 rounded-[16px] bg-[var(--lm-bg-bubble)] px-3.5 py-2.5 text-[14.5px] leading-[1.65] text-[var(--lm-text-primary)]">
           {message.attachments && message.attachments.length > 0 && (
             <AttachmentStrip attachments={message.attachments} />
           )}
           {message.content && <span className="whitespace-pre-wrap px-1">{message.content}</span>}
-
-          <div className="absolute -bottom-2 left-auto right-2 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+          {message.content && (
             <button
-              onClick={handleCopy}
-              className="flex items-center gap-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--lm-text-muted)] shadow-sm hover:text-[var(--lm-text-primary)]"
+              type="button"
+              onClick={handleCopyMessage}
               title="复制消息"
+              aria-label="复制消息"
+              className="absolute -right-9 top-1.5 flex h-6 w-6 items-center justify-center rounded-md text-[var(--lm-text-muted)] opacity-0 transition-opacity hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)] group-hover:opacity-100"
             >
-              {copied ? <Check size={10} className="text-[var(--lm-success)]" /> : <Copy size={10} />}
-              <span>{copied ? '已复制' : '复制'}</span>
+              {copied ? <Check size={12} /> : <Copy size={12} />}
             </button>
-          </div>
+          )}
         </div>
       </div>
     )
@@ -60,7 +218,7 @@ export const MessageItem = memo(function MessageItem({ message }: MessageItemPro
   if (role === 'system' || role === 'tool') {
     const isError = message.variant === 'error'
     return (
-      <div className="flex animate-fade-in justify-center">
+      <div data-ui="message" className="flex animate-fade-in justify-center">
         <div
           className={
             isError
@@ -76,48 +234,80 @@ export const MessageItem = memo(function MessageItem({ message }: MessageItemPro
   }
 
   // ── Assistant: avatar + flowing prose ──────────────────────────────
-  return (
-    <div className="group relative flex animate-fade-in gap-3">
-      <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--lm-accent-soft)] text-[12px] font-bold text-[var(--lm-accent-text)]">
-        L
-      </div>
+  const showActions = !isStreaming && (onRegenerate !== undefined || message.content)
 
-      <div className="min-w-0 flex-1">
+  return (
+    <div data-ui="message" className="group animate-fade-in">
+      <div className="min-w-0">
         {message.thinking && (
           <ThinkingBlock content={message.thinking} state={message.thinkingState} />
         )}
 
         {message.toolCalls && message.toolCalls.length > 0 && (
-          <div className="mb-2.5 space-y-1.5">
-            {message.toolCalls.map((tc) => (
-              <ToolCallBlock key={tc.id} toolCall={tc} />
-            ))}
+          <div className="mb-2 space-y-0.5">
+            <ToolCallList toolCalls={message.toolCalls} workDir={workDir} />
           </div>
         )}
 
-        {message.content ? (
-          <div className="relative">
-            <div className="lm-markdown">
-              <Markdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS}>
+        <div className="relative">
+          {message.content ? (
+            isStreaming ? (
+              // Streaming: render plain text + cursor instead of re-parsing the
+              // whole growing markdown on every delta (O(n²) otherwise). The
+              // final markdown render happens once when the turn ends.
+              <div className="whitespace-pre-wrap text-[15px] leading-[1.72] text-[var(--lm-text-primary)] [font-family:var(--lm-font-serif)]">
                 {message.content}
-              </Markdown>
+                <span className="lm-cursor-blink ml-0.5 inline-block text-[var(--lm-accent-text)]">▍</span>
+              </div>
+            ) : (
+              <OpenTargetBaseDirContext.Provider value={workDir}>
+                <div data-ui="assistant-body" className="lm-markdown">
+                  <Markdown
+                    remarkPlugins={REMARK_PLUGINS}
+                    rehypePlugins={REHYPE_PLUGINS}
+                    urlTransform={markdownUrlTransform}
+                    components={MARKDOWN_COMPONENTS}
+                  >
+                    {message.content}
+                  </Markdown>
+                </div>
+              </OpenTargetBaseDirContext.Provider>
+            )
+          ) : message.thinkingState === 'streaming' && !message.thinking ? (
+            <div className="flex items-center gap-1.5 py-1 text-[12.5px] text-[var(--lm-accent-text)] font-medium">
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--lm-accent)] animate-ping" />
+              <span>正在深度分析思考…</span>
             </div>
+          ) : null}
 
-            {/* Hover Action Bar */}
-            <div className="mt-1 flex items-center gap-2 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-              <button
-                onClick={handleCopy}
-                className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
-                title="复制回答"
-              >
-                {copied ? <Check size={11} className="text-[var(--lm-success)]" /> : <Copy size={11} />}
-                <span>{copied ? '已复制' : '复制回答'}</span>
-              </button>
+          {showActions && (
+            <div className="absolute -top-2 right-0 flex items-center gap-0.5 rounded-md bg-[var(--lm-bg-elevated)] px-1 py-0.5 opacity-0 shadow-[var(--lm-shadow-soft)] transition-opacity group-hover:opacity-100">
+              {onRegenerate !== undefined && (
+                <button
+                  type="button"
+                  onClick={onRegenerate}
+                  title="重新生成"
+                  aria-label="重新生成"
+                  className="flex h-6 items-center gap-1 rounded-md px-1.5 text-[10px] text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
+                >
+                  <RotateCcw size={12} />
+                  重新生成
+                </button>
+              )}
+              {message.content && (
+                <button
+                  type="button"
+                  onClick={handleCopyMessage}
+                  title="复制消息"
+                  aria-label="复制消息"
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
+                >
+                  {copied ? <Check size={12} /> : <Copy size={12} />}
+                </button>
+              )}
             </div>
-          </div>
-        ) : message.thinkingState === 'streaming' ? (
-          <span className="lm-pulse text-[13px] text-[var(--lm-text-muted)]">思考中…</span>
-        ) : null}
+          )}
+        </div>
       </div>
     </div>
   )

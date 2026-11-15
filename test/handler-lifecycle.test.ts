@@ -101,6 +101,7 @@ function createWindow() {
     removeListener: vi.fn((channel: string) => {
       windowListeners.delete(channel)
     }),
+    listeners: { webContents: webContentsListeners, window: windowListeners },
   }
 }
 
@@ -201,6 +202,133 @@ describe('desktop handler lifecycle', () => {
     await registration.close()
   })
 
+  it('routes no-project sessions to the main-process sentinel workspace', async () => {
+    const session = {
+      id: 'session-noproject',
+      summary: {
+        id: 'session-noproject',
+        workDir: 'C:/Users/test/.lmcode/no-project-workspace',
+      },
+      onEvent: vi.fn(() => vi.fn()),
+      setApprovalHandler: vi.fn(),
+      setQuestionHandler: vi.fn(),
+    }
+    const harness = {
+      configPath: 'C:/Users/test/.lmcode/config.toml',
+      createSession: vi.fn(async () => session),
+    }
+    const registration = registerAllHandlers(
+      harness as never,
+      createWindow() as never,
+      'file:///renderer/index.html',
+      undefined,
+      'C:/Users/test/.lmcode/no-project-workspace',
+    )
+
+    const summary = await invoke('lmcode:createSession', { noProject: true })
+    expect(summary).toEqual(session.summary)
+    expect(harness.createSession).toHaveBeenCalledWith({
+      workDir: 'C:/Users/test/.lmcode/no-project-workspace',
+      model: undefined,
+      thinking: undefined,
+      permission: undefined,
+    })
+
+    // The sentinel directory is resolved by the main process only — a
+    // renderer cannot combine `noProject` with a path of its own.
+    await expect(
+      invoke('lmcode:createSession', { noProject: true, workDir: 'C:/elsewhere' }),
+    ).rejects.toThrow('no-project')
+
+    // Without `noProject`, an empty workDir is still rejected.
+    await expect(invoke('lmcode:createSession', { workDir: '   ' })).rejects.toThrow(
+      'project directory is required',
+    )
+
+    await expect(invoke('lmcode:getNoProjectWorkDir')).resolves.toBe(
+      'C:/Users/test/.lmcode/no-project-workspace',
+    )
+
+    await registration.close()
+  })
+
+  it('normalizes a question response that omits the result into a dismissal', async () => {
+    const handlers: FakeSessionHandlers = { approval: undefined, question: undefined }
+    const session = {
+      id: 'session-question',
+      summary: { id: 'session-question', workDir: 'C:/work' },
+      onEvent: vi.fn(() => vi.fn()),
+      setApprovalHandler: vi.fn((handler) => {
+        handlers.approval = handler
+      }),
+      setQuestionHandler: vi.fn((handler) => {
+        handlers.question = handler
+      }),
+    }
+    const harness = {
+      configPath: 'C:/Users/test/.lmcode/config.toml',
+      createSession: vi.fn(async () => session),
+    }
+    const mainWindow = createWindow()
+    const registration = registerAllHandlers(
+      harness as never,
+      mainWindow as never,
+      'file:///renderer/index.html',
+    )
+    await invoke('lmcode:createSession', { workDir: 'C:/work' })
+
+    const pending = handlers.question?.({ questions: [] })
+    const requestId = mainWindow.webContents.send.mock.calls
+      .filter(([channel]) => channel === 'lmcode:questionRequest')
+      .map(([, payload]) => (payload as { requestId: string }).requestId)[0]
+    expect(requestId).toBeDefined()
+
+    // A renderer payload without `result` must resolve the consumer's question
+    // promise as a dismissal — `undefined` would crash the agent-core answer
+    // normalization on `Object.keys(undefined)`.
+    await invoke('lmcode:respondQuestion', { requestId })
+    await expect(pending).resolves.toBeNull()
+
+    await registration.close()
+  })
+
+  it('rejects a UNC workDir while keeping the guard exemptions usable', async () => {
+    const session = {
+      id: 'session-workdir',
+      summary: { id: 'session-workdir', workDir: 'C:/work' },
+      onEvent: vi.fn(() => vi.fn()),
+      setApprovalHandler: vi.fn(),
+      setQuestionHandler: vi.fn(),
+    }
+    const harness = {
+      configPath: 'C:/Users/test/.lmcode/config.toml',
+      createSession: vi.fn(async () => session),
+    }
+    const registration = registerAllHandlers(
+      harness as never,
+      createWindow() as never,
+      'file:///renderer/index.html',
+    )
+
+    // A UNC workDir would open an SMB session and load `.lmcode/mcp.json`
+    // from the remote share, so the desktop refuses it outright.
+    await expect(
+      invoke('lmcode:createSession', { workDir: '\\\\attacker\\share\\proj' }),
+    ).rejects.toThrow('UNC')
+    await expect(
+      invoke('lmcode:createSession', { workDir: '//attacker/share/proj' }),
+    ).rejects.toThrow('UNC')
+    expect(harness.createSession).not.toHaveBeenCalled()
+
+    // The shared guard still admits WSL and extended local paths.
+    await invoke('lmcode:createSession', { workDir: '\\\\wsl$\\Ubuntu\\home\\me\\app' })
+    expect(harness.createSession).toHaveBeenCalledWith(
+      expect.objectContaining({ workDir: '\\\\wsl$\\Ubuntu\\home\\me\\app' }),
+    )
+
+    await registration.close()
+  })
+
   it('bridges goal, plan, compaction, and history controls to the active SDK session', async () => {
     const goal = {
       goalId: 'goal-1',
@@ -220,10 +348,16 @@ describe('desktop handler lifecycle', () => {
       },
       notes: [],
     }
+    const sessionEventListeners = new Set<(event: unknown) => void>()
     const session = {
       id: 'session-controls',
       summary: { id: 'session-controls', workDir: 'C:/work' },
-      onEvent: vi.fn(() => vi.fn()),
+      onEvent: vi.fn((listener: (event: unknown) => void) => {
+        sessionEventListeners.add(listener)
+        return () => {
+          sessionEventListeners.delete(listener)
+        }
+      }),
       setApprovalHandler: vi.fn(),
       setQuestionHandler: vi.fn(),
       createGoal: vi.fn(async () => goal),
@@ -231,7 +365,18 @@ describe('desktop handler lifecycle', () => {
       updateGoalStatus: vi.fn(async () => ({ ...goal, status: 'paused' })),
       cancelGoal: vi.fn(async () => ({ ...goal, status: 'complete' })),
       setPlanMode: vi.fn(async () => undefined),
-      compact: vi.fn(async () => undefined),
+      // `compact()` is only the begin-ack; the real outcome arrives as a
+      // session event, which is what the IPC must resolve with.
+      compact: vi.fn(async () => {
+        for (const listener of Array.from(sessionEventListeners)) {
+          listener({
+            type: 'compaction.completed',
+            result: { summary: 'summary', compactedCount: 3, tokensBefore: 90, tokensAfter: 30 },
+            agentId: 'main',
+            sessionId: 'session-controls',
+          })
+        }
+      }),
       undoHistory: vi.fn(async () => undefined),
       steer: vi.fn(async () => undefined),
       listCronJobs: vi.fn(async () => []),
@@ -266,7 +411,15 @@ describe('desktop handler lifecycle', () => {
     await invoke('lmcode:updateGoalStatus', 'session-controls', 'paused')
     await invoke('lmcode:cancelGoal', 'session-controls')
     await invoke('lmcode:setPlanMode', 'session-controls', true)
-    await invoke('lmcode:compactSession', 'session-controls', 'retain decisions')
+    await expect(
+      invoke('lmcode:compactSession', 'session-controls', 'retain decisions'),
+    ).resolves.toEqual({
+      outcome: 'completed',
+      compactedCount: 3,
+      tokensBefore: 90,
+      tokensAfter: 30,
+      elapsedMs: expect.any(Number),
+    })
     await invoke('lmcode:undoHistory', 'session-controls', 2)
     await invoke('lmcode:steerMessage', 'session-controls', {
       text: 'focus on the failing test',
@@ -385,6 +538,54 @@ describe('desktop handler lifecycle', () => {
     await registration.close()
   })
 
+  it('serves session history from cache until the session emits an event', async () => {
+    let emit: ((event: unknown) => void) | undefined
+    const history = [{ role: 'user', content: 'hello' }]
+    const getContext = vi.fn(async () => ({ history }))
+    const session = {
+      id: 'session-history',
+      summary: { id: 'session-history', workDir: 'C:/work' },
+      onEvent: vi.fn((listener: (event: unknown) => void) => {
+        emit = listener
+        return vi.fn()
+      }),
+      setApprovalHandler: vi.fn(),
+      setQuestionHandler: vi.fn(),
+      getResumeState: vi.fn(() => ({})),
+      getContext,
+    }
+    const harness = {
+      configPath: 'C:/Users/test/.lmcode/config.toml',
+      listSessions: vi.fn(async () => []),
+      resumeSession: vi.fn(async () => session),
+    }
+    const registration = registerAllHandlers(
+      harness as never,
+      createWindow() as never,
+      'file:///renderer/index.html',
+    )
+    await invoke('lmcode:resumeSession', 'session-history')
+
+    // Concurrent opens share one snapshot instead of cloning it twice.
+    const [first, second] = await Promise.all([
+      invoke('lmcode:getSessionHistory', 'session-history'),
+      invoke('lmcode:getSessionHistory', 'session-history'),
+    ])
+    expect(getContext).toHaveBeenCalledTimes(1)
+    expect(second).toEqual(first)
+
+    // Re-opening the conversation reuses the cached snapshot.
+    await invoke('lmcode:getSessionHistory', 'session-history')
+    expect(getContext).toHaveBeenCalledTimes(1)
+
+    // Any event means the context moved on, so the snapshot is rebuilt.
+    emit?.({ type: 'assistant.delta', delta: 'x' })
+    await invoke('lmcode:getSessionHistory', 'session-history')
+    expect(getContext).toHaveBeenCalledTimes(2)
+
+    await registration.close()
+  })
+
   it('does not attach a resumed session after its renderer registration closes', async () => {
     const session = {
       id: 'session-late',
@@ -416,6 +617,115 @@ describe('desktop handler lifecycle', () => {
     expect(session.setApprovalHandler).not.toHaveBeenCalled()
     expect(session.setQuestionHandler).not.toHaveBeenCalled()
     expect(session.getContext).not.toHaveBeenCalled()
+  })
+
+  it('keeps pending interactions across in-page navigation but cancels on cross-document navigation', async () => {
+    const handlers: FakeSessionHandlers = { approval: undefined, question: undefined }
+    const session = {
+      id: 'session-nav',
+      summary: { id: 'session-nav' },
+      onEvent: vi.fn(() => vi.fn()),
+      setApprovalHandler: vi.fn((handler) => {
+        handlers.approval = handler
+      }),
+      setQuestionHandler: vi.fn((handler) => {
+        handlers.question = handler
+      }),
+    }
+    const mainWindow = createWindow()
+    const registration = registerAllHandlers(
+      {
+        configPath: 'C:/Users/test/.lmcode/config.toml',
+        createSession: vi.fn(async () => session),
+      } as never,
+      mainWindow as never,
+      'file:///renderer/index.html',
+    )
+    await invoke('lmcode:createSession', { workDir: 'C:/work' })
+
+    const approvalPromise = handlers.approval?.({ action: 'needs approval' })
+    let settled = false
+    void approvalPromise?.then(() => {
+      settled = true
+    })
+    const navigation = mainWindow.listeners.webContents.get('did-start-navigation')
+    const finishedLoad = mainWindow.listeners.webContents.get('did-finish-load')
+    expect(navigation).toBeDefined()
+    expect(finishedLoad).toBeDefined()
+    const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
+
+    // The first document load must not cancel approvals that started during
+    // handler attach (scheduled sessions, etc.).
+    navigation?.({}, 'file:///renderer/index.html', false, true)
+    finishedLoad?.()
+    await flush()
+    expect(settled).toBe(false)
+
+    // In-page navigations (pushState/hash) keep the UI and its dialogs alive.
+    navigation?.({}, 'file:///renderer/index.html#section', true, true)
+    await flush()
+    expect(settled).toBe(false)
+
+    // Subframe navigations never cancel main-window dialogs either.
+    navigation?.({}, 'https://example.com/frame', false, false)
+    await flush()
+    expect(settled).toBe(false)
+
+    // A later cross-document main-frame navigation destroys the UI: settle now.
+    navigation?.({}, 'file:///renderer/index.html', false, true)
+    await expect(approvalPromise).resolves.toEqual({ decision: 'cancelled' })
+
+    await registration.close()
+  })
+
+  it('serializes session deletion against an in-flight resume of the same session', async () => {
+    const unsubscribeEvent = vi.fn()
+    const session = {
+      id: 'session-race',
+      summary: { id: 'session-race', workDir: 'C:/work' },
+      onEvent: vi.fn(() => unsubscribeEvent),
+      setApprovalHandler: vi.fn(),
+      setQuestionHandler: vi.fn(),
+      getResumeState: vi.fn(() => undefined),
+    }
+    const resume = Promise.withResolvers<typeof session>()
+    const harness = {
+      configPath: 'C:/Users/test/.lmcode/config.toml',
+      listSessions: vi.fn(async () => []),
+      resumeSession: vi.fn(() => resume.promise),
+      deleteSession: vi.fn(async () => undefined),
+    }
+    const registration = registerAllHandlers(
+      harness as never,
+      createWindow() as never,
+      'file:///renderer/index.html',
+    )
+
+    const resumed = invoke('lmcode:resumeSession', 'session-race')
+    await vi.waitFor(() => {
+      expect(harness.resumeSession).toHaveBeenCalledWith({ id: 'session-race' })
+    })
+
+    const deleted = invoke('lmcode:deleteSession', 'session-race')
+    // The delete must wait for the in-flight resume before touching the store,
+    // otherwise the resume would re-attach the deleted session afterwards.
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(harness.deleteSession).not.toHaveBeenCalled()
+
+    resume.resolve(session)
+    await expect(resumed).resolves.toEqual({
+      summary: session.summary,
+      resumeState: undefined,
+    })
+    await expect(deleted).resolves.toBeUndefined()
+    expect(harness.deleteSession).toHaveBeenCalledWith('session-race')
+    expect(unsubscribeEvent).toHaveBeenCalledOnce()
+
+    // The deleted session must not remain active: selecting it again resumes anew.
+    await invoke('lmcode:resumeSession', 'session-race')
+    expect(harness.resumeSession).toHaveBeenCalledTimes(2)
+
+    await registration.close()
   })
 
   it('expires an unanswered reverse-RPC request and dismisses its renderer interaction', async () => {
@@ -454,6 +764,152 @@ describe('desktop handler lifecycle', () => {
       'lmcode:interactionSettled',
       expect.objectContaining({ requestId: requestPayload?.requestId }),
     )
+    await registration.close()
+  })
+
+  it('waits for an in-flight resume before cancelling a session', async () => {
+    const session = {
+      id: 'session-cancel-race',
+      summary: { id: 'session-cancel-race', workDir: 'C:/work' },
+      onEvent: vi.fn(() => vi.fn()),
+      setApprovalHandler: vi.fn(),
+      setQuestionHandler: vi.fn(),
+      getResumeState: vi.fn(() => undefined),
+      getContext: vi.fn(async () => ({ history: [] })),
+      cancel: vi.fn(async () => undefined),
+    }
+    const resume = Promise.withResolvers<typeof session>()
+    const harness = {
+      configPath: 'C:/Users/test/.lmcode/config.toml',
+      listSessions: vi.fn(async () => []),
+      resumeSession: vi.fn(() => resume.promise),
+    }
+    const registration = registerAllHandlers(
+      harness as never,
+      createWindow() as never,
+      'file:///renderer/index.html',
+    )
+
+    const history = invoke('lmcode:getSessionHistory', 'session-cancel-race')
+    const cancelled = invoke('lmcode:cancelResponse', 'session-cancel-race')
+    await vi.waitFor(() => {
+      expect(harness.resumeSession).toHaveBeenCalledTimes(1)
+    })
+
+    resume.resolve(session)
+    await expect(cancelled).resolves.toBeUndefined()
+    expect(session.cancel).toHaveBeenCalledOnce()
+    await history
+
+    await registration.close()
+  })
+
+  it('rejects malformed prompt payloads at the IPC schema boundary', async () => {
+    const registration = registerAllHandlers(
+      { configPath: 'C:/Users/test/.lmcode/config.toml' } as never,
+      createWindow() as never,
+      'file:///renderer/index.html',
+    )
+
+    await expect(
+      invoke('lmcode:sendMessage', 'session-1', {
+        text: 'hi',
+        attachments: [{ source: 'path', kind: 'text' }],
+      }),
+    ).rejects.toThrow(/Invalid IPC arguments on "lmcode:sendMessage"/)
+
+    await registration.close()
+  })
+
+  it('treats cancel of a session that is not live as a no-op', async () => {
+    const registration = registerAllHandlers(
+      { configPath: 'C:/Users/test/.lmcode/config.toml', listSessions: vi.fn(async () => []) } as never,
+      createWindow() as never,
+      'file:///renderer/index.html',
+    )
+
+    await expect(invoke('lmcode:cancelResponse', 'missing-session')).resolves.toBeUndefined()
+    await registration.close()
+  })
+
+  it('rejects a new resume while delete is still tearing the session down', async () => {
+    const session = {
+      id: 'session-teardown',
+      summary: { id: 'session-teardown', workDir: 'C:/work' },
+      onEvent: vi.fn(() => vi.fn()),
+      setApprovalHandler: vi.fn(),
+      setQuestionHandler: vi.fn(),
+      getResumeState: vi.fn(() => undefined),
+      getContext: vi.fn(async () => ({ history: [] })),
+      getStatus: vi.fn(async () => ({ permission: 'manual' })),
+    }
+    const resume = Promise.withResolvers<typeof session>()
+    const deleted = Promise.withResolvers<void>()
+    const harness = {
+      configPath: 'C:/Users/test/.lmcode/config.toml',
+      listSessions: vi.fn(async () => []),
+      resumeSession: vi.fn(() => resume.promise),
+      deleteSession: vi.fn(() => deleted.promise),
+    }
+    const registration = registerAllHandlers(
+      harness as never,
+      createWindow() as never,
+      'file:///renderer/index.html',
+    )
+
+    const history = invoke('lmcode:getSessionHistory', 'session-teardown')
+    await vi.waitFor(() => {
+      expect(harness.resumeSession).toHaveBeenCalledTimes(1)
+    })
+    const deleting = invoke('lmcode:deleteSession', 'session-teardown')
+    resume.resolve(session)
+    await vi.waitFor(() => {
+      expect(harness.deleteSession).toHaveBeenCalledTimes(1)
+    })
+
+    await expect(invoke('lmcode:getSessionStatus', 'session-teardown')).rejects.toThrow(/closing/)
+    deleted.resolve()
+    await expect(deleting).resolves.toBeUndefined()
+    await history
+    await registration.close()
+  })
+
+  it('still deletes a session whose close teardown is already in flight', async () => {
+    const session = {
+      id: 'session-close-delete',
+      summary: { id: 'session-close-delete', workDir: 'C:/work' },
+      onEvent: vi.fn(() => vi.fn()),
+      setApprovalHandler: vi.fn(),
+      setQuestionHandler: vi.fn(),
+    }
+    const closed = Promise.withResolvers<void>()
+    const harness = {
+      configPath: 'C:/Users/test/.lmcode/config.toml',
+      createSession: vi.fn(async () => session),
+      closeSession: vi.fn(() => closed.promise),
+      deleteSession: vi.fn(async () => undefined),
+      listSessions: vi.fn(async () => []),
+    }
+    const registration = registerAllHandlers(
+      harness as never,
+      createWindow() as never,
+      'file:///renderer/index.html',
+    )
+    await invoke('lmcode:createSession', { workDir: 'C:/work' })
+
+    const closing = invoke('lmcode:closeSession', 'session-close-delete')
+    await vi.waitFor(() => {
+      expect(harness.closeSession).toHaveBeenCalledTimes(1)
+    })
+    const deleting = invoke('lmcode:deleteSession', 'session-close-delete')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(harness.deleteSession).not.toHaveBeenCalled()
+
+    closed.resolve()
+    await expect(closing).resolves.toBeUndefined()
+    await expect(deleting).resolves.toBeUndefined()
+    expect(harness.deleteSession).toHaveBeenCalledWith('session-close-delete')
+
     await registration.close()
   })
 })

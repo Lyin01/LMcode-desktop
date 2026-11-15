@@ -49,12 +49,34 @@ export const desktopPromptRequestSchema = z.object({
   attachments: z.array(promptAttachmentInputSchema),
 })
 
-export const createSessionOptionsSchema = z.object({
-  workDir: z.string().trim().min(1),
-  model: z.string().optional(),
-  thinking: z.string().optional(),
-  permission: permissionModeSchema.optional(),
-})
+export const createSessionOptionsSchema = z
+  .object({
+    workDir: z.string().trim().optional(),
+    noProject: z.boolean().optional(),
+    model: z.string().optional(),
+    thinking: z.string().optional(),
+    permission: permissionModeSchema.optional(),
+  })
+  .superRefine((value, ctx) => {
+    const workDir = value.workDir ?? ''
+    if (value.noProject === true) {
+      if (workDir.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'A no-project session cannot also specify a project directory',
+          path: ['workDir'],
+        })
+      }
+      return
+    }
+    if (workDir.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'A project directory is required to create a desktop session',
+        path: ['workDir'],
+      })
+    }
+  })
 
 export const createCronJobInputSchema = z.object({
   cron: z.string().trim().min(1),
@@ -82,9 +104,12 @@ export const approvalResponsePayloadSchema = z.object({
 export const questionResponsePayloadSchema = z.object({
   requestId: z.string().trim().min(1),
   // The question result is a reverse-RPC response whose shape is owned by the
-  // agent-core consumer; the desktop only forwards it. Validate the envelope
-  // here and leave the payload to the SDK consumer.
-  result: z.unknown(),
+  // agent-core consumer; the desktop only forwards it. `null` is a real value
+  // (the question was dismissed), and a payload that omits the key must land
+  // on it here: forwarding `undefined` would reach the consumer's answer
+  // normalization as a non-null result, where `Object.keys(undefined)` throws
+  // and surfaces as a misleading "failed to ask the user" turn error.
+  result: z.unknown().nullable().default(null),
 })
 
 export const mcpServerConfigSchema = z.record(z.string(), z.unknown())
@@ -113,6 +138,8 @@ export const addMcpServerArgsSchema = z.tuple([
 
 export const applyGitHunkActionArgsSchema = z.tuple([sessionIdSchema, gitHunkActionInputSchema])
 
+export const setComputerUseEnabledArgsSchema = z.tuple([sessionIdSchema, z.boolean()])
+
 export const setGitFileStagedArgsSchema = z.tuple([
   sessionIdSchema,
   z.string().trim().min(1),
@@ -130,6 +157,99 @@ export const respondApprovalArgsSchema = z.tuple([approvalResponsePayloadSchema]
 export const respondQuestionArgsSchema = z.tuple([questionResponsePayloadSchema])
 
 export const worktreeHandoffArgsSchema = z.tuple([sessionIdSchema, z.string().trim().min(1)])
+
+export const openPathArgsSchema = z.tuple([z.string()])
+
+export const openExternalArgsSchema = z.tuple([z.string()])
+
+export const sessionIdArgsSchema = z.tuple([sessionIdSchema])
+
+export const setModelArgsSchema = z.tuple([sessionIdSchema, z.string().trim().min(1)])
+
+export const setThinkingArgsSchema = z.tuple([sessionIdSchema, z.string().trim().min(1)])
+
+export const undoHistoryArgsSchema = z.tuple([
+  sessionIdSchema,
+  z.number().int().positive(),
+])
+
+export const compactSessionArgsSchema = z.preprocess(
+  (value) =>
+    Array.isArray(value) ? value.filter((entry) => entry !== undefined) : value,
+  z.union([z.tuple([sessionIdSchema]), z.tuple([sessionIdSchema, z.string()])]),
+)
+
+export const setConfigArgsSchema = z.tuple([z.record(z.string(), z.unknown())])
+
+export const idArgsSchema = z.tuple([z.string().trim().min(1)])
+
+export const renameSessionArgsSchema = z.tuple([sessionIdSchema, z.string().trim().min(1)])
+
+export const setAllGitFilesStagedArgsSchema = z.tuple([sessionIdSchema, z.boolean()])
+
+export const commitGitChangesArgsSchema = z.tuple([sessionIdSchema, z.string().trim().min(1)])
+
+export const writeTerminalArgsSchema = z.tuple([sessionIdSchema, z.string()])
+
+/** sessionId + a non-empty name/id (MCP server, skill, cron job, task, git path). */
+export const sessionNamedArgsSchema = z.tuple([sessionIdSchema, z.string().trim().min(1)])
+
+export const activateSkillArgsSchema = z.preprocess(
+  (value) =>
+    Array.isArray(value) ? value.filter((entry) => entry !== undefined) : value,
+  z.union([
+    sessionNamedArgsSchema,
+    z.tuple([sessionIdSchema, z.string().trim().min(1), z.string()]),
+  ]),
+)
+
+export const searchMemoriesArgsSchema = z.tuple([z.string().max(4_000)])
+
+// ── Purge（会话覆盖段 / 规则库 / 技能）──────────────────────────
+
+export const purgeTextArgsSchema = z.tuple([z.string().max(256 * 1024)])
+
+export const purgeRevertArgsSchema = z.tuple([z.boolean()])
+
+export const purgeRuleIdSchema = z.string().trim().min(1).max(64)
+
+export const purgeRuleSaveArgsSchema = z.tuple([purgeRuleIdSchema, z.string().max(256 * 1024)])
+
+export const purgeRuleToggleArgsSchema = z.tuple([purgeRuleIdSchema, z.boolean()])
+
+export const purgeIdArgsSchema = z.tuple([purgeRuleIdSchema])
+
+export const setRemoteEnabledArgsSchema = z.tuple([z.boolean()])
+
+export const setRemotePortArgsSchema = z.tuple([
+  z.number().int().min(1_024).max(65_535),
+])
+
+export const saveTextFileArgsSchema = z.tuple([
+  z.object({
+    suggestedName: z.string(),
+    content: z.string(),
+  }),
+])
+
+export const filePathArgsSchema = z.tuple([z.string().trim().min(1)])
+
+export const inlineImageArgsSchema = z.tuple([
+  z.string().trim().min(1),
+  z.string().min(1),
+])
+
+export const optionalStringArgsSchema = z.preprocess(
+  (value) =>
+    Array.isArray(value) ? value.filter((entry) => entry !== undefined) : value,
+  z.union([z.tuple([]), z.tuple([z.string()])]),
+)
+
+export const optionalBooleanArgsSchema = z.preprocess(
+  (value) =>
+    Array.isArray(value) ? value.filter((entry) => entry !== undefined) : value,
+  z.union([z.tuple([]), z.tuple([z.boolean()])]),
+)
 
 /**
  * Validate an IPC argument list against a tuple schema. Returns the parsed

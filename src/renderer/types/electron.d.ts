@@ -1,14 +1,19 @@
 import type {
   BackgroundTaskInfo,
+  ComputerUseStatus,
   CronJobInfo,
   GoalSnapshotData,
   LmcodeConfig,
   LmcodeConfigPatch,
+  PermissionMode,
   SessionStatus,
 } from '@lmcode-cli/lmcode-sdk'
 import type {
   ApprovalRequestPayload,
   ApprovalResponsePayload,
+  CompactSessionOutcome,
+  DesktopCreateSessionOptions,
+  DesktopNotificationPayload,
   InteractionSettledPayload,
   QuestionRequestPayload,
   QuestionResponsePayload,
@@ -22,6 +27,11 @@ import type {
   GitRepositorySnapshot,
 } from '../../shared/git-types'
 import type { ProjectTerminalInfo, TerminalOutputPayload } from '../../shared/terminal-types'
+import type {
+  PurgeApplyResult,
+  PurgeSkill,
+  PurgeStatus,
+} from '../../shared/purge-types'
 import type { GitWorktreeInfo } from '../../shared/worktree-types'
 import type {
   DesktopPromptRequest,
@@ -32,6 +42,12 @@ import type {
   DesktopMenuCommandPayload,
   DesktopMenuState,
 } from '../../shared/menu-types'
+import type { ProviderUsageSnapshot } from '../../shared/provider-usage-types'
+import type { RemoteFirewallStatus, RemoteState } from '../../shared/remote-types'
+import type {
+  ComputerUseDriverInfo,
+  ComputerUseInstallResult,
+} from '../../shared/computer-use-types'
 
 declare global {
 interface SessionSummary {
@@ -65,6 +81,8 @@ interface MemorySummary {
   readonly recordedAt: number
   readonly projectDir: string
   readonly tags?: string[]
+  /** `'preference'` records a stable user habit; absent/`'task'` is an experience record. */
+  readonly kind?: 'task' | 'preference'
 }
 
 interface BackgroundTaskInfo {
@@ -104,14 +122,11 @@ interface McpServerInfo {
 
 interface LmcodeAPI {
   // Session management
-  createSession: (opts: {
-    workDir: string
-    model?: string
-    thinking?: string
-    permission?: 'yolo' | 'manual' | 'auto'
-  }) => Promise<SessionSummary>
+  createSession: (opts: DesktopCreateSessionOptions) => Promise<SessionSummary>
 
   selectWorkDirectory: (initialDirectory?: string) => Promise<string | undefined>
+
+  getNoProjectWorkDir: () => Promise<string>
 
   resumeSession: (id: string) => Promise<{
     summary: SessionSummary
@@ -121,6 +136,11 @@ interface LmcodeAPI {
   deleteSession: (id: string) => Promise<void>
 
   exportSession: (id: string) => Promise<string>
+
+  saveTextFile: (input: {
+    readonly suggestedName: string
+    readonly content: string
+  }) => Promise<string | null>
 
   renameSession: (id: string, title: string) => Promise<void>
 
@@ -146,12 +166,21 @@ interface LmcodeAPI {
   stopMcpServer: (sessionId: string, name: string) => Promise<void>
   removeMcpServer: (sessionId: string, name: string) => Promise<void>
 
+  // Computer use
+  getComputerUseDriver: () => Promise<ComputerUseDriverInfo>
+
+  installComputerUseDriver: () => Promise<ComputerUseInstallResult>
+
+  getComputerUseStatus: (sessionId: string) => Promise<ComputerUseStatus>
+
+  setComputerUseEnabled: (sessionId: string, enabled: boolean) => Promise<ComputerUseStatus>
+
   // Session control
   setModel: (sessionId: string, model: string) => Promise<void>
 
   setThinking: (sessionId: string, level: string) => Promise<void>
 
-  setPermission: (sessionId: string, mode: string) => Promise<void>
+  setPermission: (sessionId: string, mode: PermissionMode) => Promise<void>
 
   createGoal: (
     sessionId: string,
@@ -170,7 +199,7 @@ interface LmcodeAPI {
 
   setPlanMode: (sessionId: string, enabled: boolean) => Promise<void>
 
-  compactSession: (sessionId: string, instruction?: string) => Promise<void>
+  compactSession: (sessionId: string, instruction?: string) => Promise<CompactSessionOutcome>
 
   undoHistory: (sessionId: string, count?: number) => Promise<void>
 
@@ -191,7 +220,13 @@ interface LmcodeAPI {
   // Config
   getConfig: () => Promise<LmcodeConfig>
 
+  getProviderUsage: (force?: boolean) => Promise<ProviderUsageSnapshot>
+
   setConfig: (patch: LmcodeConfigPatch) => Promise<LmcodeConfig>
+
+  removeProvider: (providerId: string) => Promise<LmcodeConfig>
+
+  removeModel: (modelId: string) => Promise<LmcodeConfig>
 
   // File operations
   getPathForFile: (file: File) => string
@@ -248,6 +283,13 @@ interface LmcodeAPI {
   // Config store access
   getHomeDir: () => Promise<string>
 
+  // File / link opening (output files, context menu actions). The string
+  // result is an empty string on success or a user-facing error message.
+  openPath: (filePath: string) => Promise<string>
+  openExternal: (url: string) => Promise<void>
+  showItemInFolder: (filePath: string) => Promise<string>
+  openInVscode: (filePath: string) => Promise<string>
+
   // Event listeners
   onSessionEvent: (callback: (event: SessionEventPayload) => void) => () => void
 
@@ -264,12 +306,40 @@ interface LmcodeAPI {
 
   updateMenuState: (state: DesktopMenuState) => void
 
+  // Desktop notifications (fire-and-forget; main decides whether to show)
+  sendDesktopNotification: (payload: DesktopNotificationPayload) => void
+
   // Memory
   listMemories: () => Promise<MemorySummary[]>
 
   searchMemories: (query: string) => Promise<MemorySummary[]>
 
   deleteMemory: (id: string) => Promise<void>
+
+  // Purge（会话覆盖段 / 规则库 / 技能）
+  purgeStatus: () => Promise<PurgeStatus>
+
+  purgeSavePrompt: (text: string) => Promise<PurgeStatus>
+
+  purgeClearPrompt: () => Promise<PurgeStatus>
+
+  purgeApply: () => Promise<PurgeApplyResult>
+
+  purgeRevert: (restore: boolean) => Promise<PurgeApplyResult>
+
+  purgeSaveRule: (id: string, body: string) => Promise<PurgeStatus>
+
+  purgeSetRuleEnabled: (id: string, enabled: boolean) => Promise<PurgeStatus>
+
+  purgeDeleteRule: (id: string) => Promise<PurgeStatus>
+
+  purgeListSkills: () => Promise<readonly PurgeSkill[]>
+
+  purgeImportSkill: () => Promise<PurgeStatus | undefined>
+
+  purgeDeleteSkill: (id: string) => Promise<PurgeStatus>
+
+  purgeReveal: () => Promise<void>
 
   // Background tasks
   stopTask: (sessionId: string, taskId: string) => Promise<void>
@@ -280,6 +350,21 @@ interface LmcodeAPI {
   respondApproval: (payload: ApprovalResponsePayload) => Promise<void>
 
   respondQuestion: (payload: QuestionResponsePayload) => Promise<void>
+
+  // Remote service
+  getRemoteState: () => Promise<RemoteState>
+
+  setRemoteEnabled: (enabled: boolean) => Promise<RemoteState>
+
+  setRemotePort: (port: number) => Promise<RemoteState>
+
+  regenerateRemoteToken: () => Promise<RemoteState>
+
+  getRemoteFirewallStatus: () => Promise<RemoteFirewallStatus>
+
+  repairRemoteFirewall: () => Promise<RemoteFirewallStatus>
+
+  onRemoteStateChanged: (callback: (state: RemoteState) => void) => () => void
 
   // App control
   quit: () => void

@@ -1,4 +1,5 @@
-import type { Event } from '@lmcode-cli/lmcode-sdk'
+import type { Event, PermissionMode } from '@lmcode-cli/lmcode-sdk'
+import type { DocumentSourceFormat } from '../../shared/file-types'
 import type { ThinkingEffort } from '@/lib/thinking'
 
 export type {
@@ -32,6 +33,8 @@ export interface UserAttachment {
   readonly sizeBytes?: number
   readonly truncated?: boolean
   readonly previewUrl?: string
+  /** Set when the text was extracted from an Excel/Word/PDF document. */
+  readonly sourceFormat?: DocumentSourceFormat
 }
 
 export interface ToolCallInfo {
@@ -40,7 +43,17 @@ export interface ToolCallInfo {
   args: string
   status: 'pending' | 'running' | 'completed' | 'failed'
   result?: string
+  /**
+   * Image parts carried by the tool result (a computer-use screenshot, for
+   * example). Kept beside `result` instead of inside it: serializing these
+   * into the text would put hundreds of kilobytes of base64 in the card.
+   */
+  resultImages?: string[]
   progress?: string
+  /** 工具调用开始时间（tool.call.started 事件），用于耗时显示。 */
+  startedAt?: number
+  /** 工具调用结束时间（tool.result 事件）。 */
+  endedAt?: number
 }
 
 export interface TokenUsageSummary {
@@ -56,9 +69,11 @@ export interface SessionInfo {
   workDir: string
   createdAt: number
   updatedAt: number
+  /** 最近一次用户提问，用于侧栏搜索。 */
+  lastPrompt?: string
   model?: string
   thinkingLevel: ThinkingEffort
-  permission: string
+  permission: PermissionMode
   contextTokens: number
   maxContextTokens: number
   usage?: TokenUsageSummary

@@ -15,6 +15,7 @@ import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/stores/session-store'
 import { useSubagentStore, type SubagentEntry } from '@/stores/subagent-store'
 import { useTaskStore } from '@/stores/task-store'
+import { isImeConfirmKey } from '@/lib/ime'
 
 interface SubagentsPanelProps {
   readonly open: boolean
@@ -108,9 +109,9 @@ export function SubagentsPanel({ open, onClose }: SubagentsPanelProps) {
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-40 flex">
-      <div className="absolute inset-0 bg-black/30 backdrop-blur-sm" onClick={onClose} />
-      <aside className="relative z-10 ml-auto flex h-full w-[440px] flex-col border-l border-[var(--lm-border)] bg-[var(--lm-bg-base)] shadow-[var(--lm-shadow-pop)]">
+    <div className="fixed inset-x-0 top-0 bottom-[var(--lm-global-usage-height)] z-40 flex">
+      <div className="absolute inset-0 bg-[rgba(20,20,19,0.18)]" onClick={onClose} />
+      <aside className="relative z-10 ml-auto flex h-full w-[440px] flex-col border-l border-[var(--lm-border)] bg-[var(--lm-bg-base)] shadow-[var(--lm-shadow-drawer)]">
         <header className="flex items-center gap-2 border-b border-[var(--lm-border)] px-4 py-3.5">
           <Bot size={16} className="text-[var(--lm-accent-text)]" />
           <div className="min-w-0 flex-1">
@@ -213,7 +214,9 @@ export function SubagentsPanel({ open, onClose }: SubagentsPanelProps) {
                               [agent.subagentId]: event.target.value,
                             }))}
                             onKeyDown={(event) => {
-                              if (event.key === 'Enter') void steerAgent(agent)
+                              if (event.key === 'Enter' && !isImeConfirmKey(event)) {
+                                void steerAgent(agent)
+                              }
                             }}
                             placeholder="补充方向，通知主 Agent 调整…"
                             className="min-w-0 flex-1 rounded-lg border border-[var(--lm-border-strong)] bg-[var(--lm-bg-base)] px-2 py-1.5 text-[10px] text-[var(--lm-text-primary)]"

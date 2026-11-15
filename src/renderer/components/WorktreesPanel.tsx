@@ -12,6 +12,7 @@ import {
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/stores/session-store'
 import type { GitWorktreeInfo } from '../../shared/worktree-types'
+import { isImeConfirmKey } from '@/lib/ime'
 
 interface WorktreesPanelProps {
   readonly open: boolean
@@ -151,9 +152,9 @@ export function WorktreesPanel({ open, onClose }: WorktreesPanelProps) {
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-40 flex">
-      <div className="absolute inset-0 bg-black/30 backdrop-blur-sm" onClick={onClose} />
-      <aside className="relative z-10 ml-auto flex h-full w-[440px] flex-col border-l border-[var(--lm-border)] bg-[var(--lm-bg-base)] shadow-[var(--lm-shadow-pop)]">
+    <div className="fixed inset-x-0 top-0 bottom-[var(--lm-global-usage-height)] z-40 flex">
+      <div className="absolute inset-0 bg-[rgba(20,20,19,0.18)]" onClick={onClose} />
+      <aside className="relative z-10 ml-auto flex h-full w-[440px] flex-col border-l border-[var(--lm-border)] bg-[var(--lm-bg-base)] shadow-[var(--lm-shadow-drawer)]">
         <header className="flex items-center gap-2 border-b border-[var(--lm-border)] px-4 py-3.5">
           <GitFork size={16} className="text-[var(--lm-accent-text)]" />
           <div className="min-w-0 flex-1">
@@ -188,7 +189,7 @@ export function WorktreesPanel({ open, onClose }: WorktreesPanelProps) {
                 value={branchName}
                 onChange={(event) => setBranchName(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter') void createAndHandoff()
+                  if (event.key === 'Enter' && !isImeConfirmKey(event)) void createAndHandoff()
                 }}
                 disabled={creating || isStreaming}
                 className="min-w-0 flex-1 rounded-lg border border-[var(--lm-border-strong)] bg-[var(--lm-bg-base)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--lm-text-primary)] focus:border-[var(--lm-accent)] disabled:opacity-50"

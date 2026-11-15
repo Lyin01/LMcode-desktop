@@ -42,21 +42,21 @@ describe('desktop background session results', () => {
       type: 'turn.started',
       turnId: 1,
       origin: { kind: 'user' },
-      agentId: 'agent-b',
+      agentId: 'main',
       sessionId: 'session-b',
     })
     store.handleEvent('session-b', {
       type: 'assistant.delta',
       turnId: 1,
       delta: 'Scheduled result',
-      agentId: 'agent-b',
+      agentId: 'main',
       sessionId: 'session-b',
     })
     store.handleEvent('session-b', {
       type: 'turn.ended',
       turnId: 1,
       reason: 'completed',
-      agentId: 'agent-b',
+      agentId: 'main',
       sessionId: 'session-b',
     })
 
@@ -72,6 +72,84 @@ describe('desktop background session results', () => {
       expect.objectContaining({ role: 'assistant', content: 'Scheduled result' }),
     ])
     expect(useSessionStore.getState().bg['session-b']).toBeUndefined()
+  })
+
+  it('parks streaming events for a session not yet in the session list', () => {
+    const store = useSessionStore.getState()
+    store.handleEvent('cron-session', {
+      type: 'turn.started',
+      turnId: 1,
+      origin: { kind: 'user' },
+      agentId: 'main',
+      sessionId: 'cron-session',
+    })
+    store.handleEvent('cron-session', {
+      type: 'assistant.delta',
+      turnId: 1,
+      delta: 'Scheduled result',
+      agentId: 'main',
+      sessionId: 'cron-session',
+    })
+
+    expect(useSessionStore.getState().bg['cron-session']).toMatchObject({
+      unread: true,
+      messages: [expect.objectContaining({ role: 'assistant', content: 'Scheduled result' })],
+    })
+  })
+
+  it('drops streaming events for a session that was deleted', () => {
+    const store = useSessionStore.getState()
+    store.removeDeletedSession('session-b', [
+      useSessionStore.getState().sessions.find((session) => session.id === 'session-a')!,
+    ])
+    store.handleEvent('session-b', {
+      type: 'turn.started',
+      turnId: 1,
+      origin: { kind: 'user' },
+      agentId: 'main',
+      sessionId: 'session-b',
+    })
+
+    expect(useSessionStore.getState().bg['session-b']).toBeUndefined()
+  })
+
+  it('does not resurrect a deleted session when listSessions still returns it', () => {
+    const store = useSessionStore.getState()
+    const leftover = {
+      id: 'session-b',
+      workDir: 'C:/repo-b',
+      createdAt: 1,
+      updatedAt: 1,
+      thinkingLevel: 'medium' as const,
+      permission: 'manual' as const,
+      contextTokens: 0,
+      maxContextTokens: 1_000,
+      isStreaming: false,
+    }
+    store.removeDeletedSession('session-b', [
+      store.sessions.find((session) => session.id === 'session-a')!,
+      leftover,
+    ])
+
+    expect(useSessionStore.getState().sessions.map((session) => session.id)).toEqual(['session-a'])
+
+    store.setSessions([
+      store.sessions.find((session) => session.id === 'session-a')!,
+      leftover,
+    ])
+    store.setSessionStreaming('session-b', true)
+    store.enqueueMessage('session-b', 'should not queue')
+    store.handleEvent('session-b', {
+      type: 'turn.started',
+      turnId: 1,
+      origin: { kind: 'user' },
+      agentId: 'main',
+      sessionId: 'session-b',
+    })
+
+    expect(useSessionStore.getState().sessions.map((session) => session.id)).toEqual(['session-a'])
+    expect(useSessionStore.getState().bg['session-b']).toBeUndefined()
+    expect(useSessionStore.getState().messageQueue['session-b']).toBeUndefined()
   })
 
   it('keeps delayed user-facing errors with the session that produced them', () => {

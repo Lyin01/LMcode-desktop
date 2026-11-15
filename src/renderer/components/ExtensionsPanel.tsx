@@ -1,9 +1,12 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import {
   X, Blocks, Zap, Server, RefreshCw, Square, Trash2, Plus,
   Loader2, AlertTriangle, CheckCircle2, Play,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { createLatestRequestGate } from '@/lib/latest-request'
+import { parseStdioCommandLine } from '@/lib/mcp-stdio-command'
+import { activateModalPanel } from '@/lib/modal-panel-controller'
 import { useSessionStore } from '@/stores/session-store'
 
 interface ExtensionsPanelProps {
@@ -38,7 +41,18 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
   const [skills, setSkills] = useState<SkillSummary[]>([])
   const [servers, setServers] = useState<McpServerInfo[]>([])
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  // Latest-wins guard: a slow resolve from a superseded refresh (session or
+  // tab switch, manual refresh) must not overwrite newer data.
+  const refreshGateRef = useRef(createLatestRequestGate())
+  const panelRef = useRef<HTMLDivElement>(null)
+  // Stable close callback for the modal controller: the effect below must not
+  // tear down (and wrongly restore focus) just because the parent re-rendered
+  // and produced a new onClose identity while the panel is open.
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
   // Add-server form
   const [showAdd, setShowAdd] = useState(false)
@@ -47,18 +61,37 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
   const [newTarget, setNewTarget] = useState('')
 
   const refresh = useCallback(async () => {
-    if (!sessionId) return
+    const gate = refreshGateRef.current
+    // Begin before the null check: when the session is deleted
+    // (sessionId -> null) the old ticket must still be invalidated so a
+    // slow in-flight resolve cannot write the deleted session's data.
+    const ticket = gate.begin()
+    if (!sessionId) {
+      setSkills([])
+      setServers([])
+      setLoadError(null)
+      return
+    }
     setLoading(true)
+    setLoadError(null)
     try {
       if (tab === 'skills') {
-        setSkills(await window.lmcodeAPI.listSkills(sessionId))
+        const next = await window.lmcodeAPI.listSkills(sessionId)
+        if (!gate.isCurrent(ticket)) return
+        setSkills(next)
       } else {
-        setServers(await window.lmcodeAPI.listMcpServers(sessionId))
+        const next = await window.lmcodeAPI.listMcpServers(sessionId)
+        if (!gate.isCurrent(ticket)) return
+        setServers(next)
       }
     } catch (err) {
+      if (!gate.isCurrent(ticket)) return
       console.error('Failed to load extensions:', err)
+      setSkills([])
+      setServers([])
+      setLoadError(err instanceof Error ? err.message : '无法读取扩展状态')
     } finally {
-      setLoading(false)
+      if (gate.isCurrent(ticket)) setLoading(false)
     }
   }, [sessionId, tab])
 
@@ -66,20 +99,23 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
     if (open) void refresh()
   }, [open, tab, refresh])
 
+  // Modal lifecycle: initial focus lands on the dialog container itself (so
+  // the title is announced first), Escape closes, Tab rings inside the panel,
+  // and closing restores focus to the sidebar trigger.
   useEffect(() => {
-    if (!open) return
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [open, onClose])
+    if (!open || !panelRef.current) return
+    return activateModalPanel(panelRef.current, { onClose: () => onCloseRef.current() })
+  }, [open])
 
   const activateSkill = async (name: string) => {
     if (!sessionId) return
+    setActionError(null)
     try {
       await window.lmcodeAPI.activateSkill(sessionId, name)
       onClose() // skill runs in the chat — show it
     } catch (err) {
       console.error('Failed to activate skill:', err)
+      setActionError(err instanceof Error ? err.message : '无法运行技能')
     }
   }
 
@@ -89,11 +125,13 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
   ) => {
     if (!sessionId) return
     setBusy(name)
+    setActionError(null)
     try {
       await fn(sessionId, name)
       await refresh()
     } catch (err) {
       console.error('MCP action failed:', err)
+      setActionError(err instanceof Error ? err.message : 'MCP 操作失败')
     } finally {
       setBusy(null)
     }
@@ -102,10 +140,16 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
   const addServer = async () => {
     if (!sessionId || !newName.trim() || !newTarget.trim()) return
     setBusy('__add__')
+    setActionError(null)
     try {
       const config =
         newType === 'stdio'
-          ? { command: newTarget.trim() }
+          ? (() => {
+              const parsed = parseStdioCommandLine(newTarget)
+              return parsed.args.length > 0
+                ? { command: parsed.command, args: [...parsed.args] }
+                : { command: parsed.command }
+            })()
           : { url: newTarget.trim() }
       await window.lmcodeAPI.addMcpServer(sessionId, newName.trim(), config)
       setNewName('')
@@ -114,6 +158,7 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
       await refresh()
     } catch (err) {
       console.error('Failed to add MCP server:', err)
+      setActionError(err instanceof Error ? err.message : '无法添加 MCP 服务器')
     } finally {
       setBusy(null)
     }
@@ -122,17 +167,27 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-40 flex">
-      <div className="absolute inset-0 bg-black/30 backdrop-blur-sm" onClick={onClose} />
+    <div className="fixed inset-x-0 top-0 bottom-[var(--lm-global-usage-height)] z-40 flex">
+      <div aria-hidden="true" className="absolute inset-0 bg-[rgba(20,20,19,0.18)]" onClick={onClose} />
 
-      <div className="relative z-10 ml-auto flex h-full w-[420px] flex-col border-l border-[var(--lm-border)] bg-[var(--lm-bg-base)] shadow-[var(--lm-shadow-pop)]">
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="lm-extensions-panel-title"
+        className="relative z-10 ml-auto flex h-full w-[420px] flex-col border-l border-[var(--lm-border)] bg-[var(--lm-bg-base)] shadow-[var(--lm-shadow-drawer)]"
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[var(--lm-border)] px-4 py-3.5">
           <div className="flex items-center gap-2">
             <Blocks size={16} className="text-[var(--lm-accent-text)]" />
-            <h2 className="text-[15px] font-semibold text-[var(--lm-text-primary)]">扩展</h2>
+            <h2 id="lm-extensions-panel-title" className="text-[14px] font-medium tracking-[-0.01em] text-[var(--lm-text-primary)]">扩展</h2>
           </div>
           <button
+            type="button"
+            aria-label="关闭扩展"
+            title="关闭扩展"
             onClick={onClose}
             className="rounded-md p-1 text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
           >
@@ -177,7 +232,13 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
           {/* ── Skills ── */}
           {sessionId && tab === 'skills' && (
             <>
-              {!loading && skills.length === 0 && (
+              {!loading && loadError && (
+                <p className="px-2 py-8 text-center text-[13px] text-[var(--lm-error)]">{loadError}</p>
+              )}
+              {actionError && (
+                <p className="mb-2 px-2 text-[12px] text-[var(--lm-error)]">{actionError}</p>
+              )}
+              {!loading && !loadError && skills.length === 0 && (
                 <p className="px-2 py-8 text-center text-[13px] text-[var(--lm-text-muted)]">暂无技能</p>
               )}
               <div className="space-y-1.5">
@@ -249,6 +310,9 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
                     placeholder={newType === 'stdio' ? '启动命令，如 npx -y @foo/mcp' : '服务器 URL'}
                     className="w-full rounded-lg border border-[var(--lm-border-strong)] bg-[var(--lm-bg-base)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--lm-accent)]"
                   />
+                  {actionError && (
+                    <p className="text-[12px] text-[var(--lm-error)]">{actionError}</p>
+                  )}
                   <div className="flex justify-end gap-2">
                     <button
                       onClick={() => setShowAdd(false)}
@@ -275,7 +339,13 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
                 </button>
               )}
 
-              {!loading && servers.length === 0 && (
+              {!loading && loadError && (
+                <p className="px-2 py-6 text-center text-[13px] text-[var(--lm-error)]">{loadError}</p>
+              )}
+              {actionError && !showAdd && (
+                <p className="mb-2 px-2 text-[12px] text-[var(--lm-error)]">{actionError}</p>
+              )}
+              {!loading && !loadError && servers.length === 0 && (
                 <p className="px-2 py-6 text-center text-[13px] text-[var(--lm-text-muted)]">
                   暂无 MCP 服务器
                 </p>

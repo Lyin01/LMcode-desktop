@@ -6,9 +6,7 @@ import type {
   Session,
   Event,
   LmcodeHarness,
-  ApprovalRequest,
   ApprovalResponse,
-  QuestionRequest,
   QuestionResult,
   SessionSummary,
   ResumedSessionState,
@@ -18,13 +16,34 @@ import type {
   CronJobInfo,
   BackgroundTaskInfo,
   SessionStatus,
+  ComputerUseStatus,
+  Logger,
 } from '@lmcode-cli/lmcode-sdk'
-import { randomUUID } from 'node:crypto'
-import { dirname } from 'node:path'
+import { writeFile } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import {
+  isUnsafeRemoteOrUncPath,
+  isUnsafeShellOpenPath,
+  normalizeOpenPathTarget,
+  safeDirectoryDialogPath,
+  safeSaveFileName,
+} from '../../shared/open-path-guard.js'
+import { isSafeExternalHttpsUrl } from '../../shared/security.js'
+import type { RemoteFirewallStatus, RemoteState } from '../../shared/remote-types.js'
+import { getRemoteFirewallStatus, repairRemoteFirewall } from '../remote/firewall.js'
+import { getComputerUseDriverInfo, installComputerUseDriver } from '../computer-use.js'
+import { PurgeService } from '../purge/service.js'
+import type { PurgeApplyResult, PurgeSkill, PurgeStatus } from '../../shared/purge-types.js'
 import type {
-  ApprovalRequestPayload,
-  InteractionSettledPayload,
-  QuestionRequestPayload,
+  ComputerUseDriverInfo,
+  ComputerUseInstallResult,
+} from '../../shared/computer-use-types.js'
+import type {
+  CompactSessionOutcome,
+  DesktopCreateSessionOptions,
+  DesktopNotificationPayload,
 } from '../../shared/ipc-types.js'
 import type {
   GitCommitResult,
@@ -51,8 +70,13 @@ import {
   resolveGitWorktree,
 } from '../git-worktree.js'
 import { ProjectTerminalManager } from '../project-terminal.js'
-import { PendingInteractionRegistry } from './pending-interactions.js'
+import { compactSessionAndWait } from '../compaction.js'
 import { isTrustedIpcSender } from '../security.js'
+import { checkShellOpenTarget } from '../shell-open-target.js'
+import {
+  InteractionHub,
+  type InteractionSurface,
+} from '../remote/interaction-hub.js'
 import {
   buildDesktopPromptInput,
   readFileAttachment,
@@ -64,56 +88,110 @@ import type {
   FileAttachmentPreview,
   TextAttachment,
 } from '../../shared/file-types.js'
-import { scheduledSessionIds } from '../scheduled-sessions.js'
+import { resumeScheduledSessions, scheduledSessionIds } from '../scheduled-sessions.js'
+import { IdleSessionReaper } from '../session-reaper.js'
 import {
+  restoreRedactedConfigPatch,
+  sanitizeConfigForRenderer,
+} from '../config-security.js'
+import { ProviderUsageService } from '../provider-usage.js'
+import { isPermissionMode } from '../../shared/permission-mode.js'
+import type { ProviderUsageSnapshot } from '../../shared/provider-usage-types.js'
+import {
+  activateSkillArgsSchema,
   addMcpServerArgsSchema,
   applyGitHunkActionArgsSchema,
+  compactSessionArgsSchema,
+  commitGitChangesArgsSchema,
   createCronJobArgsSchema,
   createGoalArgsSchema,
   createSessionArgsSchema,
   discardGitFileChangesArgsSchema,
+  filePathArgsSchema,
+  idArgsSchema,
+  inlineImageArgsSchema,
+  optionalBooleanArgsSchema,
+  optionalStringArgsSchema,
   parseIpcArgs,
   promptArgsSchema,
+  purgeIdArgsSchema,
+  purgeRevertArgsSchema,
+  purgeRuleSaveArgsSchema,
+  purgeRuleToggleArgsSchema,
+  purgeTextArgsSchema,
+  renameSessionArgsSchema,
   respondApprovalArgsSchema,
   respondQuestionArgsSchema,
+  saveTextFileArgsSchema,
+  searchMemoriesArgsSchema,
+  sessionNamedArgsSchema,
+  setAllGitFilesStagedArgsSchema,
+  setConfigArgsSchema,
   setGitFileStagedArgsSchema,
+  setModelArgsSchema,
   setPermissionArgsSchema,
   setPlanModeArgsSchema,
+  setRemoteEnabledArgsSchema,
+  setRemotePortArgsSchema,
+  setThinkingArgsSchema,
+  undoHistoryArgsSchema,
   updateGoalStatusArgsSchema,
   worktreeHandoffArgsSchema,
+  writeTerminalArgsSchema,
+  openExternalArgsSchema,
+  openPathArgsSchema,
+  sessionIdArgsSchema,
+  setComputerUseEnabledArgsSchema,
 } from '../../shared/ipc-schemas.js'
-import type { ZodType } from 'zod'
 
 interface SessionEntry {
   session: Session
   unsubscribeEvent: () => void
+  /** Last IPC/event activity; drives idle-session reclamation. */
+  lastActivityAt: number
+  /** True between turn start and end events; a pending turn must not be reclaimed. */
+  turnActive: boolean
+  /**
+   * Last history snapshot handed to the renderer. Reopening a conversation
+   * otherwise re-serialises the whole transcript — including base64 images —
+   * across the IPC boundary. Dropped as soon as the session emits anything.
+   */
+  historyCache?: unknown
+  /** Bumped on every session event so a slow snapshot is never cached stale. */
+  historyRevision: number
+  /** Shared in-flight snapshot so concurrent opens clone the history once. */
+  historyRequest?: Promise<unknown>
 }
-
-const CANCELLED_APPROVAL: ApprovalResponse = { decision: 'cancelled' }
-const REVERSE_RPC_TIMEOUT_MS = 300_000
 
 export interface DesktopHandlerRegistration {
   close(): Promise<void>
+  invalidateProviderUsage(): void
 }
 
-function notifyInteractionSettled(
-  mainWindow: BrowserWindow,
-  requestId: string,
-  sessionId: string,
-): void {
-  if (mainWindow.isDestroyed()) return
-  const payload: InteractionSettledPayload = { requestId, sessionId }
-  try {
-    mainWindow.webContents.send('lmcode:interactionSettled', payload)
-  } catch {
-    // Renderer teardown can race the destroyed check.
-  }
+/**
+ * Remote-service control surface used by the settings panel. Implemented by
+ * `RemoteManager`; defined as an interface so the IPC layer never depends on
+ * the manager's implementation details.
+ */
+export interface RemoteController {
+  getState(): RemoteState
+  setEnabled(enabled: boolean): Promise<RemoteState>
+  setPort(port: number): Promise<RemoteState>
+  regenerateToken(): Promise<RemoteState>
+  dropSession(sessionId: string): void
+  setHostReleaseSession(handler: (sessionId: string) => Promise<void>): void
 }
 
 /**
  * Send a desktop notification (approval request, task completed, etc.)
  */
-function sendNotification(title: string, body: string): void {
+function sendNotification(title: string, body: string, mainWindow?: BrowserWindow): void {
+  const focused =
+    mainWindow !== undefined &&
+    !mainWindow.isDestroyed() &&
+    typeof mainWindow.isFocused === 'function' &&
+    mainWindow.isFocused()
+  if (focused) return
   if (Notification.isSupported()) {
     const notification = new Notification({ title, body })
     notification.on('click', () => {
@@ -135,6 +213,11 @@ export function registerAllHandlers(
   harness: LmcodeHarness,
   mainWindow: BrowserWindow,
   trustedRendererUrl: string,
+  logger: Logger | undefined = undefined,
+  noProjectWorkDir: string | undefined = undefined,
+  hub: InteractionHub = new InteractionHub(),
+  remote: RemoteController | undefined = undefined,
+  memoryStore: MemoryMemoStore | undefined = undefined,
 ): DesktopHandlerRegistration {
   const invokeChannels: string[] = []
   const eventListeners: Array<{
@@ -142,8 +225,52 @@ export function registerAllHandlers(
     readonly listener: (event: IpcMainEvent, ...args: unknown[]) => void
   }> = []
   const activeSessions = new Map<string, SessionEntry>()
-  const pendingApprovals = new PendingInteractionRegistry<ApprovalResponse>()
-  const pendingQuestions = new PendingInteractionRegistry<QuestionResult>()
+  const credentialRoots = [harness.homeDir, dirname(harness.configPath)]
+
+  // The renderer is the primary interaction surface. Remote clients attach
+  // their own surface so approvals/questions reach every UI that is watching
+  // the session; the first responder settles the request.
+  const rendererSurface: InteractionSurface = {
+    name: 'renderer',
+    sendApproval: (payload) => {
+      if (closing || mainWindow.isDestroyed()) return false
+      try {
+        sendNotification(
+          'LMCODE - 审批请求',
+          `需要审批：${payload.request.action || '执行操作'}`,
+          mainWindow,
+        )
+        mainWindow.webContents.send('lmcode:approvalRequest', payload)
+        return true
+      } catch {
+        return false
+      }
+    },
+    sendQuestion: (payload) => {
+      if (mainWindow.isDestroyed()) return false
+      try {
+        mainWindow.webContents.send('lmcode:questionRequest', payload)
+        return true
+      } catch {
+        return false
+      }
+    },
+    notifySettled: (payload) => {
+      if (mainWindow.isDestroyed()) return
+      try {
+        mainWindow.webContents.send('lmcode:interactionSettled', payload)
+      } catch {
+        // Renderer teardown can race the destroyed check.
+      }
+    },
+  }
+  // Idempotent: replace any surface previously registered under this name
+  // (a recreated window re-registers while the old registration may still be
+  // draining its cleanup).
+  hub.detachSurface('renderer')
+  hub.attachSurface(rendererSurface)
+  const auditLog = logger?.createChild({ surface: 'desktop-ipc' })
+  const providerUsage = new ProviderUsageService({ loadConfig: () => harness.getConfig() })
   let closing = false
   let closePromise: Promise<void> | undefined
   const terminalManager = new ProjectTerminalManager((payload: TerminalOutputPayload) => {
@@ -155,9 +282,16 @@ export function registerAllHandlers(
     }
   })
 
-  function settleSessionInteractions(sessionId: string): void {
-    pendingApprovals.settleSession(sessionId, CANCELLED_APPROVAL)
-    pendingQuestions.settleSession(sessionId, null)
+  // The no-project sentinel directory is resolved by the main process only.
+  // The renderer can ask for it (to recognize such sessions) but can never
+  // steer it — `noProject` session requests never accept a caller path.
+  function resolveNoProjectWorkDir(): string {
+    if (noProjectWorkDir) return noProjectWorkDir
+    const homeDir = harness.homeDir
+    if (typeof homeDir === 'string' && homeDir.trim().length > 0) {
+      return join(homeDir, 'no-project-workspace')
+    }
+    throw new Error('The no-project workspace directory is not configured')
   }
 
   /** Set up event forwarding and reverse-RPC handlers for one live session. */
@@ -169,10 +303,21 @@ export function registerAllHandlers(
     if (prior) {
       prior.unsubscribeEvent()
       activeSessions.delete(session.id)
-      settleSessionInteractions(session.id)
+      hub.settleSession(session.id)
     }
 
     const unsubscribeEvent = session.onEvent((event: Event) => {
+      const seen = activeSessions.get(session.id)
+      if (seen !== undefined) {
+        // Any event — a streamed reply, a tool update, a turn boundary —
+        // counts as activity for idle-session reclamation.
+        seen.lastActivityAt = Date.now()
+        if (event.type === 'turn.started') seen.turnActive = true
+        else if (event.type === 'turn.ended') seen.turnActive = false
+        // The context moved, so the snapshot handed out earlier is stale.
+        seen.historyCache = undefined
+        seen.historyRevision += 1
+      }
       if (!closing && !mainWindow.isDestroyed()) {
         try {
           mainWindow.webContents.send('lmcode:sessionEvent', {
@@ -185,84 +330,37 @@ export function registerAllHandlers(
       }
     })
 
-    session.setApprovalHandler((request: ApprovalRequest): Promise<ApprovalResponse> => {
-      if (closing) return Promise.resolve(CANCELLED_APPROVAL)
+    hub.bindSession(session)
 
-      sendNotification(
-        'LMCODE - 审批请求',
-        `需要审批：${request.action || '执行操作'}`,
-      )
-
-      const requestId = `approval:${session.id}:${randomUUID()}`
-      const promise = pendingApprovals.request(requestId, session.id, {
-        timeoutMs: REVERSE_RPC_TIMEOUT_MS,
-        timeoutValue: CANCELLED_APPROVAL,
-        onSettled: (settledRequestId, sessionId) => {
-          notifyInteractionSettled(mainWindow, settledRequestId, sessionId)
-        },
-      })
-
-      if (!mainWindow.isDestroyed()) {
-        const payload: ApprovalRequestPayload = {
-          sessionId: session.id,
-          requestId,
-          request,
-        }
-        try {
-          mainWindow.webContents.send('lmcode:approvalRequest', payload)
-        } catch {
-          pendingApprovals.settle(requestId, CANCELLED_APPROVAL)
-        }
-      } else {
-        pendingApprovals.settle(requestId, CANCELLED_APPROVAL)
-      }
-      return promise
+    activeSessions.set(session.id, {
+      session,
+      unsubscribeEvent,
+      lastActivityAt: Date.now(),
+      turnActive: false,
+      historyRevision: 0,
     })
-
-    session.setQuestionHandler((request: QuestionRequest): Promise<QuestionResult> => {
-      if (closing) return Promise.resolve(null)
-
-      const requestId = `question:${session.id}:${randomUUID()}`
-      const promise = pendingQuestions.request(requestId, session.id, {
-        timeoutMs: REVERSE_RPC_TIMEOUT_MS,
-        timeoutValue: null,
-        onSettled: (settledRequestId, sessionId) => {
-          notifyInteractionSettled(mainWindow, settledRequestId, sessionId)
-        },
-      })
-
-      if (!mainWindow.isDestroyed()) {
-        const payload: QuestionRequestPayload = {
-          sessionId: session.id,
-          requestId,
-          request,
-        }
-        try {
-          mainWindow.webContents.send('lmcode:questionRequest', payload)
-        } catch {
-          pendingQuestions.settle(requestId, null)
-        }
-      } else {
-        pendingQuestions.settle(requestId, null)
-      }
-      return promise
-    })
-
-    activeSessions.set(session.id, { session, unsubscribeEvent })
   }
 
   function secureInvoke<Args extends unknown[], Result>(
     channel: string,
     listener: (event: IpcMainInvokeEvent, ...args: Args) => Result | Promise<Result>,
-    argsSchema?: ZodType<unknown[]>,
+    schema?: Parameters<typeof parseIpcArgs>[0],
   ): void {
-    ipcMain.handle(channel, (event, ...rawArgs) => {
+    ipcMain.handle(channel, async (event, ...args) => {
       if (closing) throw new Error(`Desktop IPC registration is closed on "${channel}"`)
       if (!isTrustedIpcSender(event, mainWindow.webContents, trustedRendererUrl)) {
         throw new Error(`Rejected IPC from an untrusted renderer on "${channel}"`)
       }
-      const args = argsSchema === undefined ? rawArgs : parseIpcArgs(argsSchema, rawArgs, channel)
-      return listener(event, ...(args as Args))
+      const parsed = (schema === undefined ? args : parseIpcArgs(schema, args, channel)) as Args
+      try {
+        return await listener(event, ...parsed)
+      } catch (error) {
+        auditLog?.warn('desktop IPC operation failed', {
+          channel,
+          errorKind: error instanceof Error ? 'error' : typeof error,
+        })
+        throw error
+      }
     })
     invokeChannels.push(channel)
   }
@@ -274,7 +372,16 @@ export function registerAllHandlers(
     const wrapped = (event: IpcMainEvent, ...args: unknown[]): void => {
       if (closing) return
       if (!isTrustedIpcSender(event, mainWindow.webContents, trustedRendererUrl)) return
-      listener(event, ...(args as Args))
+      try {
+        listener(event, ...(args as Args))
+      } catch (error) {
+        // A throwing listener must not surface as an uncaught main-process
+        // exception (Electron would tear the app down mid-stream).
+        auditLog?.warn('desktop IPC listener failed', {
+          channel,
+          errorKind: error instanceof Error ? 'error' : typeof error,
+        })
+      }
     }
     ipcMain.on(channel, wrapped)
     eventListeners.push({ channel, listener: wrapped })
@@ -292,16 +399,29 @@ export function registerAllHandlers(
   // streamed reply renders with every token duplicated. Dedupe in-flight resumes
   // by caching the promise.
   const resumingSessions = new Map<string, Promise<SessionEntry>>()
+  const tearingDownSessions = new Map<string, Promise<void>>()
+
   async function ensureActiveSession(sessionId: string): Promise<SessionEntry> {
     if (closing) throw new Error('Desktop IPC registration is closed')
+    if (tearingDownSessions.has(sessionId)) {
+      throw new Error(`Session "${sessionId}" is closing`)
+    }
     const existing = activeSessions.get(sessionId)
-    if (existing) return existing
+    if (existing !== undefined && !existing.session.isClosed) {
+      existing.lastActivityAt = Date.now()
+      return existing
+    }
+    if (existing) {
+      existing.unsubscribeEvent()
+      activeSessions.delete(sessionId)
+    }
 
     const inflight = resumingSessions.get(sessionId)
     if (inflight) return inflight
 
     const pending = (async (): Promise<SessionEntry> => {
       const session = await harness.resumeSession({ id: sessionId })
+      if (closing) throw new Error('Desktop IPC registration is closed')
       setupSessionListeners(session)
       const entry = activeSessions.get(sessionId)
       if (!entry) throw new Error(`Session "${sessionId}" not found`)
@@ -312,6 +432,77 @@ export function registerAllHandlers(
       return await pending
     } finally {
       resumingSessions.delete(sessionId)
+    }
+  }
+
+  async function releaseLocalSession(sessionId: string): Promise<void> {
+    await terminalManager.stop(sessionId)
+    const entry = activeSessions.get(sessionId)
+    if (entry) {
+      entry.unsubscribeEvent()
+      activeSessions.delete(sessionId)
+      try {
+        entry.session.setApprovalHandler(undefined)
+        entry.session.setQuestionHandler(undefined)
+      } catch {
+        // Session may already be closed by a remote teardown.
+      }
+    }
+    hub.settleSession(sessionId)
+  }
+
+  type TeardownKind = 'close' | 'delete'
+  const teardownKind = new Map<string, TeardownKind>()
+
+  function finishTeardown(sessionId: string, run: Promise<void>): void {
+    if (tearingDownSessions.get(sessionId) === run) {
+      tearingDownSessions.delete(sessionId)
+      teardownKind.delete(sessionId)
+    }
+  }
+
+  async function teardownSession(
+    sessionId: string,
+    kind: TeardownKind,
+    work: () => Promise<void>,
+  ): Promise<void> {
+    const existing = tearingDownSessions.get(sessionId)
+    if (existing !== undefined) {
+      const currentKind = teardownKind.get(sessionId)
+      // Close-then-delete used to wait for close and drop the delete, leaving
+      // the session on disk. Upgrade the in-flight teardown to the stronger
+      // operation. Delete-then-close just waits — the session is already going.
+      if (kind === 'delete' && currentKind === 'close') {
+        teardownKind.set(sessionId, 'delete')
+        const chained = existing.then(work, work)
+        tearingDownSessions.set(sessionId, chained)
+        try {
+          await chained
+        } finally {
+          finishTeardown(sessionId, chained)
+        }
+        return
+      }
+      await existing
+      return
+    }
+    teardownKind.set(sessionId, kind)
+    const run = (async () => {
+      const inflightResume = resumingSessions.get(sessionId)
+      if (inflightResume) await inflightResume.catch(() => undefined)
+      await releaseLocalSession(sessionId)
+      try {
+        await work()
+      } finally {
+        remote?.dropSession(sessionId)
+        hub.settleSession(sessionId)
+      }
+    })()
+    tearingDownSessions.set(sessionId, run)
+    try {
+      await run
+    } finally {
+      finishTeardown(sessionId, run)
     }
   }
 
@@ -348,21 +539,35 @@ export function registerAllHandlers(
 
   // ── Session management ──────────────────────────────────────────
 
-  secureInvoke('lmcode:createSession', async (_event, opts: {
-    workDir: string
-    model?: string
-    thinking?: string
-    permission?: 'yolo' | 'manual' | 'auto'
-  }): Promise<SessionSummary> => {
-    const workDir = opts.workDir.trim()
+  secureInvoke('lmcode:createSession', async (_event, opts: DesktopCreateSessionOptions): Promise<SessionSummary> => {
+    const requestedWorkDir = opts.workDir?.trim() ?? ''
+    if (opts.noProject === true && requestedWorkDir) {
+      throw new Error('A no-project session cannot also specify a project directory')
+    }
+    // A renderer-chosen UNC path (`\\attacker\share`) would open an SMB session
+    // and let the new session load `.lmcode/mcp.json` (and every other file)
+    // from the remote share. Local paths only — the shared guard keeps `\\wsl$`
+    // and `\\?\C:` working.
+    if (isUnsafeRemoteOrUncPath(requestedWorkDir)) {
+      throw new Error('不支持 UNC 或远程工作目录，请选择本机项目路径')
+    }
+    const workDir = opts.noProject === true ? resolveNoProjectWorkDir() : requestedWorkDir
     if (!workDir) {
       throw new Error('A project directory is required to create a desktop session')
     }
-    const session = await harness.createSession({ ...opts, workDir })
+    const session = await harness.createSession({
+      workDir,
+      model: opts.model,
+      thinking: opts.thinking,
+      permission: opts.permission,
+    })
     setupSessionListeners(session)
     if (!session.summary) {
       throw new Error('The desktop session was created without a summary')
     }
+    auditLog?.info('desktop critical operation completed', {
+      operation: 'session.create',
+    })
     return session.summary
   }, createSessionArgsSchema)
 
@@ -371,12 +576,13 @@ export function registerAllHandlers(
     async (_event, initialDirectory?: string): Promise<string | undefined> => {
       const result = await dialog.showOpenDialog(mainWindow, {
         title: '选择 LMCODE 项目文件夹',
-        defaultPath: initialDirectory?.trim() || app.getPath('home'),
+        defaultPath: safeDirectoryDialogPath(initialDirectory, app.getPath('home')),
         properties: ['openDirectory', 'createDirectory'],
       })
       if (result.canceled) return undefined
       return result.filePaths[0]
     },
+    optionalStringArgsSchema,
   )
 
   secureInvoke('lmcode:resumeSession', async (_event, id: string): Promise<{
@@ -391,27 +597,38 @@ export function registerAllHandlers(
       summary: session.summary,
       resumeState: session.getResumeState(),
     }
-  })
+  }, sessionIdArgsSchema)
 
   secureInvoke('lmcode:deleteSession', async (_event, id: string): Promise<void> => {
-    await terminalManager.stop(id)
-    const entry = activeSessions.get(id)
-    if (entry) {
-      entry.unsubscribeEvent()
-      activeSessions.delete(id)
-    }
-    settleSessionInteractions(id)
-    try {
+    await teardownSession(id, 'delete', async () => {
       await harness.deleteSession(id)
-    } finally {
-      settleSessionInteractions(id)
-    }
-  })
+      auditLog?.info('desktop critical operation completed', {
+        operation: 'session.delete',
+      })
+    })
+  }, sessionIdArgsSchema)
 
   secureInvoke('lmcode:exportSession', async (_event, id: string): Promise<string> => {
     const result = await harness.exportSession({ id, version: app.getVersion() })
     return result.zipPath
-  })
+  }, sessionIdArgsSchema)
+
+  secureInvoke(
+    'lmcode:saveTextFile',
+    async (
+      _event,
+      input: { readonly suggestedName: string; readonly content: string },
+    ): Promise<string | null> => {
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: '导出为文件',
+        defaultPath: safeSaveFileName(input.suggestedName),
+      })
+      if (result.canceled || !result.filePath) return null
+      await writeFile(result.filePath, input.content, 'utf8')
+      return result.filePath
+    },
+    saveTextFileArgsSchema,
+  )
 
   secureInvoke('lmcode:listSessions', async (): Promise<readonly SessionSummary[]> => {
     return harness.listSessions()
@@ -419,7 +636,7 @@ export function registerAllHandlers(
 
   secureInvoke('lmcode:renameSession', async (_event, id: string, title: string): Promise<void> => {
     await harness.renameSession({ id, title })
-  })
+  }, renameSessionArgsSchema)
 
   // ── Chat ────────────────────────────────────────────────────────
 
@@ -427,7 +644,7 @@ export function registerAllHandlers(
     'lmcode:sendMessage',
     async (_event, sessionId: string, request: DesktopPromptRequest): Promise<void> => {
       const entry = await ensureActiveSession(sessionId)
-      await entry.session.prompt(await buildDesktopPromptInput(request))
+      await entry.session.prompt(await buildDesktopPromptInput(request, credentialRoots))
     },
     promptArgsSchema,
   )
@@ -436,31 +653,50 @@ export function registerAllHandlers(
     'lmcode:steerMessage',
     async (_event, sessionId: string, request: DesktopPromptRequest): Promise<void> => {
       const entry = await ensureActiveSession(sessionId)
-      await entry.session.steer(await buildDesktopPromptInput(request))
+      await entry.session.steer(await buildDesktopPromptInput(request, credentialRoots))
     },
     promptArgsSchema,
   )
 
   secureInvoke('lmcode:cancelResponse', async (_event, sessionId: string): Promise<void> => {
-    settleSessionInteractions(sessionId)
+    hub.settleSession(sessionId)
+    const teardown = tearingDownSessions.get(sessionId)
+    if (teardown !== undefined) {
+      await teardown.catch(() => undefined)
+      return
+    }
+    const inflightResume = resumingSessions.get(sessionId)
+    if (inflightResume) await inflightResume.catch(() => undefined)
+    if (tearingDownSessions.has(sessionId)) return
     const entry = activeSessions.get(sessionId)
-    if (!entry) throw new Error(`Session "${sessionId}" not found`)
+    if (!entry) return
     try {
       await entry.session.cancel()
     } finally {
-      // Cancellation can itself race a new reverse-RPC request. Sweep again
-      // after the SDK has finished unwinding the active turn.
-      settleSessionInteractions(sessionId)
+      hub.settleSession(sessionId)
     }
-  })
+  }, sessionIdArgsSchema)
 
   // Return the persisted conversation history so the UI can re-render a session's
   // messages after a restart or when switching back to it.
   secureInvoke('lmcode:getSessionHistory', async (_event, sessionId: string): Promise<unknown> => {
     const entry = await ensureActiveSession(sessionId)
-    const ctx = await entry.session.getContext()
-    return ctx.history
-  })
+    if (entry.historyCache !== undefined) return entry.historyCache
+    if (entry.historyRequest !== undefined) return entry.historyRequest
+    const revision = entry.historyRevision
+    const request: Promise<unknown> = entry.session
+      .getContext()
+      .then((ctx) => {
+        // Only cache while nothing else touched the session meanwhile.
+        if (entry.historyRevision === revision) entry.historyCache = ctx.history
+        return ctx.history
+      })
+      .finally(() => {
+        if (entry.historyRequest === request) entry.historyRequest = undefined
+      })
+    entry.historyRequest = request
+    return request
+  }, sessionIdArgsSchema)
 
   secureInvoke(
     'lmcode:getSessionStatus',
@@ -468,6 +704,7 @@ export function registerAllHandlers(
       const entry = await ensureActiveSession(sessionId)
       return entry.session.getStatus()
     },
+    sessionIdArgsSchema,
   )
 
   // ── Session control ─────────────────────────────────────────────
@@ -475,17 +712,22 @@ export function registerAllHandlers(
   secureInvoke('lmcode:setModel', async (_event, sessionId: string, model: string): Promise<void> => {
     const entry = await ensureActiveSession(sessionId)
     await entry.session.setModel(model)
-  })
+  }, setModelArgsSchema)
 
   secureInvoke('lmcode:setThinking', async (_event, sessionId: string, level: string): Promise<void> => {
     const entry = await ensureActiveSession(sessionId)
     await entry.session.setThinking(level)
-  })
+  }, setThinkingArgsSchema)
 
-  secureInvoke('lmcode:setPermission', async (_event, sessionId: string, mode: string): Promise<void> => {
-    const entry = await ensureActiveSession(sessionId)
-    await entry.session.setPermission(mode as 'yolo' | 'manual' | 'auto')
-  }, setPermissionArgsSchema)
+  secureInvoke(
+    'lmcode:setPermission',
+    async (_event, sessionId: string, mode: unknown): Promise<void> => {
+      if (!isPermissionMode(mode)) throw new Error('Invalid permission mode')
+      const entry = await ensureActiveSession(sessionId)
+      await entry.session.setPermission(mode)
+    },
+    setPermissionArgsSchema,
+  )
 
   secureInvoke(
     'lmcode:createGoal',
@@ -507,6 +749,7 @@ export function registerAllHandlers(
       const entry = await ensureActiveSession(sessionId)
       return entry.session.getGoal()
     },
+    sessionIdArgsSchema,
   )
 
   secureInvoke(
@@ -528,6 +771,7 @@ export function registerAllHandlers(
       const entry = await ensureActiveSession(sessionId)
       return entry.session.cancelGoal()
     },
+    sessionIdArgsSchema,
   )
 
   secureInvoke(
@@ -541,10 +785,18 @@ export function registerAllHandlers(
 
   secureInvoke(
     'lmcode:compactSession',
-    async (_event, sessionId: string, instruction?: string): Promise<void> => {
+    async (
+      _event,
+      sessionId: string,
+      instruction?: string,
+    ): Promise<CompactSessionOutcome> => {
       const entry = await ensureActiveSession(sessionId)
-      await entry.session.compact({ instruction })
+      // `session.compact()` only acknowledges the *begin* of an asynchronous
+      // summarization worker; wait for the session's own events so the renderer
+      // never reports a completion that has not happened.
+      return await compactSessionAndWait(entry.session, instruction)
     },
+    compactSessionArgsSchema,
   )
 
   secureInvoke(
@@ -553,22 +805,14 @@ export function registerAllHandlers(
       const entry = await ensureActiveSession(sessionId)
       await entry.session.undoHistory(count)
     },
+    undoHistoryArgsSchema,
   )
 
   secureInvoke('lmcode:closeSession', async (_event, sessionId: string): Promise<void> => {
-    await terminalManager.stop(sessionId)
-    const entry = activeSessions.get(sessionId)
-    if (entry) {
-      entry.unsubscribeEvent()
-      activeSessions.delete(sessionId)
-    }
-    settleSessionInteractions(sessionId)
-    try {
+    await teardownSession(sessionId, 'close', async () => {
       await harness.closeSession(sessionId)
-    } finally {
-      settleSessionInteractions(sessionId)
-    }
-  })
+    })
+  }, sessionIdArgsSchema)
 
   // ── Scheduled automations ──────────────────────────────────────
 
@@ -578,6 +822,7 @@ export function registerAllHandlers(
       const entry = await ensureActiveSession(sessionId)
       return entry.session.listCronJobs()
     },
+    sessionIdArgsSchema,
   )
 
   secureInvoke(
@@ -603,6 +848,7 @@ export function registerAllHandlers(
       const entry = await ensureActiveSession(sessionId)
       await entry.session.deleteCronJob(id)
     },
+    sessionNamedArgsSchema,
   )
 
   secureInvoke(
@@ -611,6 +857,7 @@ export function registerAllHandlers(
       const entry = await ensureActiveSession(sessionId)
       return entry.session.listBackgroundTasks({ activeOnly: false })
     },
+    sessionIdArgsSchema,
   )
 
   // ── Skills ──────────────────────────────────────────────────────
@@ -618,61 +865,130 @@ export function registerAllHandlers(
   secureInvoke('lmcode:listSkills', async (_event, sessionId: string): Promise<unknown> => {
     const entry = await ensureActiveSession(sessionId)
     return entry.session.listSkills()
-  })
+  }, sessionIdArgsSchema)
 
   secureInvoke('lmcode:activateSkill', async (_event, sessionId: string, name: string, args?: string): Promise<void> => {
     const entry = await ensureActiveSession(sessionId)
     await entry.session.activateSkill(name, args)
-  })
+  }, activateSkillArgsSchema)
 
   // ── MCP servers ─────────────────────────────────────────────────
 
   secureInvoke('lmcode:listMcpServers', async (_event, sessionId: string): Promise<unknown> => {
     const entry = await ensureActiveSession(sessionId)
     return entry.session.listMcpServers()
-  })
+  }, sessionIdArgsSchema)
 
   secureInvoke('lmcode:reconnectMcpServer', async (_event, sessionId: string, name: string): Promise<void> => {
     const entry = await ensureActiveSession(sessionId)
     await entry.session.reconnectMcpServer(name)
-  })
+  }, sessionNamedArgsSchema)
 
-  secureInvoke('lmcode:addMcpServer', async (_event, sessionId: string, name: string, config: Record<string, unknown>): Promise<void> => {
-    const entry = await ensureActiveSession(sessionId)
-    await entry.session.addMcpServer(name, config)
-  }, addMcpServerArgsSchema)
+  secureInvoke(
+    'lmcode:addMcpServer',
+    async (_event, sessionId: string, name: string, config: Record<string, unknown>): Promise<void> => {
+      const entry = await ensureActiveSession(sessionId)
+      await entry.session.addMcpServer(name, config)
+    },
+    addMcpServerArgsSchema,
+  )
 
   secureInvoke('lmcode:stopMcpServer', async (_event, sessionId: string, name: string): Promise<void> => {
     const entry = await ensureActiveSession(sessionId)
     await entry.session.stopMcpServer(name)
-  })
+  }, sessionNamedArgsSchema)
 
   secureInvoke('lmcode:removeMcpServer', async (_event, sessionId: string, name: string): Promise<void> => {
     const entry = await ensureActiveSession(sessionId)
     await entry.session.removeMcpServer(name)
+  }, sessionNamedArgsSchema)
+
+  // ── Computer use ────────────────────────────────────────────────
+
+  secureInvoke('lmcode:getComputerUseDriver', async (): Promise<ComputerUseDriverInfo> => {
+    return getComputerUseDriverInfo()
   })
+
+  secureInvoke('lmcode:installComputerUseDriver', async (): Promise<ComputerUseInstallResult> => {
+    const result = await installComputerUseDriver()
+    auditLog?.info('desktop critical operation completed', {
+      operation: 'computer-use.install-driver',
+      ok: result.ok,
+    })
+    return result
+  })
+
+  secureInvoke('lmcode:getComputerUseStatus', async (_event, sessionId: string): Promise<ComputerUseStatus> => {
+    const entry = await ensureActiveSession(sessionId)
+    return entry.session.getComputerUseStatus()
+  }, sessionIdArgsSchema)
+
+  secureInvoke(
+    'lmcode:setComputerUseEnabled',
+    async (_event, sessionId: string, enabled: boolean): Promise<ComputerUseStatus> => {
+      const entry = await ensureActiveSession(sessionId)
+      const status = await entry.session.setComputerUseEnabled(enabled)
+      auditLog?.info('desktop critical operation completed', {
+        operation: 'computer-use.set-enabled',
+        enabled,
+        phase: status.phase,
+      })
+      return status
+    },
+    setComputerUseEnabledArgsSchema,
+  )
 
   // ── Config ──────────────────────────────────────────────────────
 
   secureInvoke('lmcode:getConfig', async (): Promise<LmcodeConfig> => {
-    return harness.getConfig()
+    return sanitizeConfigForRenderer(await harness.getConfig())
   })
 
+  secureInvoke(
+    'lmcode:getProviderUsage',
+    async (_event, force: unknown): Promise<ProviderUsageSnapshot> => {
+      return providerUsage.get(force === true)
+    },
+    optionalBooleanArgsSchema,
+  )
+
   secureInvoke('lmcode:setConfig', async (_event, patch: LmcodeConfigPatch): Promise<LmcodeConfig> => {
-    return harness.setConfig(patch)
-  })
+    const current = await harness.getConfig()
+    const config = await harness.setConfig(restoreRedactedConfigPatch(patch, current))
+    providerUsage.invalidate()
+    auditLog?.info('desktop critical operation completed', {
+      operation: 'provider-config.update',
+    })
+    return sanitizeConfigForRenderer(config)
+  }, setConfigArgsSchema)
+
+  secureInvoke('lmcode:removeProvider', async (_event, providerId: string): Promise<LmcodeConfig> => {
+    const config = await harness.removeProvider(providerId)
+    providerUsage.invalidate()
+    auditLog?.info('desktop critical operation completed', {
+      operation: 'provider-config.remove',
+    })
+    return sanitizeConfigForRenderer(config)
+  }, idArgsSchema)
+
+  secureInvoke('lmcode:removeModel', async (_event, modelId: string): Promise<LmcodeConfig> => {
+    const config = await harness.removeModel(modelId)
+    providerUsage.invalidate()
+    return sanitizeConfigForRenderer(config)
+  }, idArgsSchema)
 
   // ── File operations ─────────────────────────────────────────────
 
   secureInvoke('lmcode:readFileContent', async (_event, filePath: string): Promise<TextAttachment> => {
-    return readTextAttachment(filePath)
-  })
+    return readTextAttachment(filePath, credentialRoots)
+  }, filePathArgsSchema)
 
   secureInvoke(
     'lmcode:readFileAttachment',
     async (_event, filePath: string): Promise<FileAttachmentPreview> => {
-      return readFileAttachment(filePath)
+      return readFileAttachment(filePath, credentialRoots)
     },
+    filePathArgsSchema,
   )
 
   secureInvoke(
@@ -680,6 +996,7 @@ export function registerAllHandlers(
     async (_event, name: string, dataUrl: string): Promise<FileAttachmentPreview> => {
       return readInlineImageAttachment(name, dataUrl)
     },
+    inlineImageArgsSchema,
   )
 
   // ── Git review ─────────────────────────────────────────────────
@@ -689,6 +1006,7 @@ export function registerAllHandlers(
     async (_event, sessionId: string): Promise<GitRepositorySnapshot> => {
       return inspectGitRepository(await getSessionWorkDir(sessionId))
     },
+    sessionIdArgsSchema,
   )
 
   secureInvoke(
@@ -696,6 +1014,7 @@ export function registerAllHandlers(
     async (_event, sessionId: string, filePath: string): Promise<GitFileDiff> => {
       return inspectGitFileDiff(await getSessionWorkDir(sessionId), filePath)
     },
+    sessionNamedArgsSchema,
   )
 
   secureInvoke(
@@ -716,6 +1035,7 @@ export function registerAllHandlers(
     async (_event, sessionId: string, staged: boolean): Promise<void> => {
       await setAllGitFilesStaged(await getSessionWorkDir(sessionId), staged)
     },
+    setAllGitFilesStagedArgsSchema,
   )
 
   secureInvoke(
@@ -740,6 +1060,9 @@ export function registerAllHandlers(
         scope,
         (target) => shell.trashItem(target),
       )
+      auditLog?.info('desktop critical operation completed', {
+        operation: 'git.discard-file',
+      })
     },
     discardGitFileChangesArgsSchema,
   )
@@ -751,14 +1074,23 @@ export function registerAllHandlers(
         await getSessionWorkDir(sessionId),
         (target) => shell.trashItem(target),
       )
+      auditLog?.info('desktop critical operation completed', {
+        operation: 'git.discard-all',
+      })
     },
+    sessionIdArgsSchema,
   )
 
   secureInvoke(
     'lmcode:commitGitChanges',
     async (_event, sessionId: string, message: string): Promise<GitCommitResult> => {
-      return commitGitChanges(await getSessionWorkDir(sessionId), message)
+      const result = await commitGitChanges(await getSessionWorkDir(sessionId), message)
+      auditLog?.info('desktop critical operation completed', {
+        operation: 'git.commit',
+      })
+      return result
     },
+    commitGitChangesArgsSchema,
   )
 
   // ── Git worktrees ───────────────────────────────────────────────
@@ -768,6 +1100,7 @@ export function registerAllHandlers(
     async (_event, sessionId: string): Promise<readonly GitWorktreeInfo[]> => {
       return listGitWorktrees(await getSessionWorkDir(sessionId))
     },
+    sessionIdArgsSchema,
   )
 
   secureInvoke(
@@ -810,6 +1143,7 @@ export function registerAllHandlers(
     async (_event, sessionId: string): Promise<ProjectTerminalInfo> => {
       return terminalManager.start(sessionId, await getSessionWorkDir(sessionId))
     },
+    sessionIdArgsSchema,
   )
 
   secureInvoke(
@@ -817,6 +1151,7 @@ export function registerAllHandlers(
     (_event, sessionId: string, input: string): void => {
       terminalManager.write(sessionId, input)
     },
+    writeTerminalArgsSchema,
   )
 
   secureInvoke(
@@ -824,6 +1159,7 @@ export function registerAllHandlers(
     async (_event, sessionId: string): Promise<void> => {
       await terminalManager.stop(sessionId)
     },
+    sessionIdArgsSchema,
   )
 
   // ── Version ─────────────────────────────────────────────────────
@@ -838,13 +1174,59 @@ export function registerAllHandlers(
     return harness.homeDir
   })
 
+  // ── Shell / file open actions ───────────────────────────────────
+  // 点击输出文件、右键「资源管理器 / VSCode 打开」都走这里。输入来自模型
+  // 可控的工具结果文本，所以只接受绝对本地路径或 https 外链，不经 shell 拼接。
+
+  secureInvoke('lmcode:openPath', async (_event, input: string): Promise<string> => {
+    const target = normalizeOpenPathTarget(input)
+    if (target === null) {
+      return typeof input !== 'string' || input.trim().length === 0 ? '路径为空' : '仅支持打开本地绝对路径'
+    }
+    if (isUnsafeShellOpenPath(target)) {
+      return '不支持直接打开可执行或脚本文件，请用「在资源管理器中显示」'
+    }
+    const checked = await checkShellOpenTarget(target)
+    if (!checked.ok) return checked.reason
+    return (await shell.openPath(target)) || ''
+  }, openPathArgsSchema)
+
+  secureInvoke('lmcode:openExternal', async (_event, url: string): Promise<void> => {
+    if (!isSafeExternalHttpsUrl(url)) return
+    await shell.openExternal(url.trim())
+  }, openExternalArgsSchema)
+
+  secureInvoke('lmcode:showItemInFolder', async (_event, input: string): Promise<string> => {
+    const target = normalizeOpenPathTarget(input)
+    if (target === null) return '仅支持打开本地绝对路径'
+    shell.showItemInFolder(target)
+    return ''
+  }, openPathArgsSchema)
+
+  secureInvoke('lmcode:openInVscode', async (_event, input: string): Promise<string> => {
+    const target = normalizeOpenPathTarget(input)
+    if (target === null) return '仅支持打开本地绝对路径'
+    const executable = resolveVscodeExecutable()
+    if (executable === null) {
+      return '未找到 VSCode（可用环境变量 LMCODE_VSCODE_PATH 指定 Code.exe 路径）'
+    }
+    const child = spawn(executable, [target], { detached: true, stdio: 'ignore' })
+    child.on('error', () => {})
+    child.unref()
+    return ''
+  }, openPathArgsSchema)
+
+  secureInvoke('lmcode:getNoProjectWorkDir', (): string => {
+    return resolveNoProjectWorkDir()
+  })
+
   // ── Approval / Question responses ──────────────────────────────
 
   secureInvoke('lmcode:respondApproval', (_event, payload: {
     requestId: string
     response: ApprovalResponse
   }): void => {
-    if (!pendingApprovals.settle(payload.requestId, payload.response)) {
+    if (!hub.respondApproval(payload.requestId, payload.response)) {
       throw new Error(`Approval request "${payload.requestId}" is no longer pending`)
     }
   }, respondApprovalArgsSchema)
@@ -853,10 +1235,46 @@ export function registerAllHandlers(
     requestId: string
     result: QuestionResult
   }): void => {
-    if (!pendingQuestions.settle(payload.requestId, payload.result)) {
+    if (!hub.respondQuestion(payload.requestId, payload.result)) {
       throw new Error(`Question request "${payload.requestId}" is no longer pending`)
     }
   }, respondQuestionArgsSchema)
+
+  // ── Remote service (settings panel control) ──────────────────────
+
+  if (remote !== undefined) {
+    remote.setHostReleaseSession(async (sessionId) => {
+      await teardownSession(sessionId, 'close', async () => {
+        // Local desktop resources only; the remote caller owns harness close/delete.
+      })
+    })
+
+    secureInvoke('lmcode:getRemoteState', async (): Promise<RemoteState> => {
+      return remote.getState()
+    })
+
+    secureInvoke('lmcode:setRemoteEnabled', async (_event, enabled: boolean): Promise<RemoteState> => {
+      return remote.setEnabled(enabled)
+    }, setRemoteEnabledArgsSchema)
+
+    secureInvoke('lmcode:setRemotePort', async (_event, port: number): Promise<RemoteState> => {
+      return remote.setPort(port)
+    }, setRemotePortArgsSchema)
+
+    secureInvoke('lmcode:regenerateRemoteToken', async (): Promise<RemoteState> => {
+      return remote.regenerateToken()
+    })
+  }
+
+  // ── Remote firewall (LAN reachability for phones) ─────────────────
+
+  secureInvoke('lmcode:getRemoteFirewallStatus', async (): Promise<RemoteFirewallStatus> => {
+    return getRemoteFirewallStatus(process.execPath)
+  })
+
+  secureInvoke('lmcode:repairRemoteFirewall', async (): Promise<RemoteFirewallStatus> => {
+    return repairRemoteFirewall(process.execPath)
+  })
 
   // ── App control ─────────────────────────────────────────────────
 
@@ -864,24 +1282,139 @@ export function registerAllHandlers(
     app.quit()
   })
 
+  // ── Desktop notifications ──────────────────────────────────────
+
+  // Renderer-originated notifications (currently: a background session's
+  // turn finished). The renderer sees everything while the window is
+  // focused, so only escalate to the OS when the user is looking
+  // elsewhere. Approval notifications keep their own main-side path.
+  secureOn('lmcode:sendNotification', (_event, payload: DesktopNotificationPayload) => {
+    if (mainWindow.isDestroyed() || mainWindow.isFocused()) return
+    if (payload?.kind !== 'turn-completed' || typeof payload.title !== 'string') return
+    if (payload.body !== undefined && typeof payload.body !== 'string') return
+    const title = payload.title.trim().slice(0, 120) || '新任务'
+    const body = (payload.body?.trim() || '后台任务的回合已完成').slice(0, 200)
+    sendNotification(`LMCODE - ${title}`, body)
+  })
+
   // ── Memory store ───────────────────────────────────────────────
 
-  // Share the user's existing memory store (~/.lmcode/memory), same dir as the
-  // shared config, so the desktop sees the memories the CLI recorded.
-  const memoryStore = new MemoryMemoStore(dirname(harness.configPath))
+  // Keep memory in the same profile boundary as this runtime's config. This is
+  // intentionally isolated from the CLI and from the other desktop profile.
+  // A shared store is injected by the app lifecycle so the remote bridge and
+  // the desktop IPC layer operate on the same SQLite store. When no store is
+  // injected, this handler owns the instance it creates and closes it here.
+  const memoryStoreInstance =
+    memoryStore ?? new MemoryMemoStore(dirname(harness.configPath))
+  const ownsMemoryStore = memoryStore === undefined
 
   secureInvoke('lmcode:listMemories', async (): Promise<MemoryMemoSummary[]> => {
-    const result = await memoryStore.list({ limit: 100 })
+    const result = await memoryStoreInstance.list({ limit: 100 })
     return result.memos
   })
 
   secureInvoke('lmcode:searchMemories', async (_event, query: string): Promise<MemoryMemoSummary[]> => {
-    const result = await memoryStore.list({ search: query, limit: 20 })
+    const result = await memoryStoreInstance.list({ search: query, limit: 20 })
     return result.memos
-  })
+  }, searchMemoriesArgsSchema)
 
   secureInvoke('lmcode:deleteMemory', async (_event, id: string): Promise<void> => {
-    await memoryStore.delete(id)
+    await memoryStoreInstance.delete(id)
+    auditLog?.info('desktop critical operation completed', {
+      operation: 'memory.delete',
+    })
+  }, idArgsSchema)
+
+  // ── Purge（会话覆盖段 / 规则库 / 技能）─────────────────────────
+  //
+  // dsh-purge 在 LMcode 上的等价物：只维护 ~/.lmcode/AGENTS.md 的标记段和
+  // ~/.lmcode/purge/*。不改审批、沙箱、工具权限——那些是宿主安全开关。
+
+  // 注意：不是 harness.homeDir —— 那是 Electron userData，AGENTS.md 只在
+  // ~/.lmcode（或 LMCODE_HOME）下被 agent-core 读取。
+  const purgeService = new PurgeService({})
+
+  secureInvoke(
+    'lmcode:purgeStatus',
+    async (): Promise<PurgeStatus> => purgeService.status(),
+  )
+
+  secureInvoke(
+    'lmcode:purgeSavePrompt',
+    async (_event, text: string): Promise<PurgeStatus> => purgeService.savePrompt(text),
+    purgeTextArgsSchema,
+  )
+
+  secureInvoke(
+    'lmcode:purgeClearPrompt',
+    async (): Promise<PurgeStatus> => purgeService.clearPrompt(),
+  )
+
+  secureInvoke(
+    'lmcode:purgeApply',
+    async (): Promise<PurgeApplyResult> => purgeService.apply(),
+  )
+
+  secureInvoke(
+    'lmcode:purgeRevert',
+    async (_event, restore: boolean): Promise<PurgeApplyResult> =>
+      purgeService.revert({ restore }),
+    purgeRevertArgsSchema,
+  )
+
+  secureInvoke(
+    'lmcode:purgeSaveRule',
+    async (_event, id: string, body: string): Promise<PurgeStatus> =>
+      purgeService.saveRule(id, body),
+    purgeRuleSaveArgsSchema,
+  )
+
+  secureInvoke(
+    'lmcode:purgeSetRuleEnabled',
+    async (_event, id: string, enabled: boolean): Promise<PurgeStatus> =>
+      purgeService.setRuleEnabled(id, enabled),
+    purgeRuleToggleArgsSchema,
+  )
+
+  secureInvoke(
+    'lmcode:purgeDeleteRule',
+    async (_event, id: string): Promise<PurgeStatus> => purgeService.deleteRule(id),
+    purgeIdArgsSchema,
+  )
+
+  secureInvoke(
+    'lmcode:purgeListSkills',
+    async (): Promise<readonly PurgeSkill[]> => purgeService.listSkills(),
+  )
+
+  secureInvoke(
+    'lmcode:purgeImportSkill',
+    async (): Promise<PurgeStatus | undefined> => {
+      const result = await dialog.showOpenDialog(mainWindow, {
+        title: '选择技能文件夹（需含 SKILL.md）',
+        defaultPath: app.getPath('home'),
+        properties: ['openDirectory'],
+      })
+      if (result.canceled) return undefined
+      const [directory] = result.filePaths
+      if (directory === undefined) return undefined
+      return purgeService.importSkill(directory)
+    },
+  )
+
+  secureInvoke(
+    'lmcode:purgeDeleteSkill',
+    async (_event, id: string): Promise<PurgeStatus> => purgeService.deleteSkill(id),
+    purgeIdArgsSchema,
+  )
+
+  secureInvoke('lmcode:purgeReveal', async (): Promise<void> => {
+    const status = await purgeService.status()
+    if (existsSync(status.target)) {
+      shell.showItemInFolder(status.target)
+      return
+    }
+    await shell.openPath(status.home)
   })
 
   // ── Background task operations ─────────────────────────────────
@@ -892,6 +1425,7 @@ export function registerAllHandlers(
       const entry = await ensureActiveSession(sessionId)
       await entry.session.stopBackgroundTask(taskId, { reason: 'Stopped from LMCODE Desktop' })
     },
+    sessionNamedArgsSchema,
   )
 
   secureInvoke(
@@ -900,36 +1434,99 @@ export function registerAllHandlers(
       const entry = await ensureActiveSession(sessionId)
       return entry.session.getBackgroundTaskOutput(taskId)
     },
+    sessionNamedArgsSchema,
   )
 
   // Cron managers are session-owned. Resume every session that has persisted
   // jobs so its automations continue firing while the desktop app is open,
   // even when that conversation is not the selected tab.
-  const scheduledSessionsActivation = (async (): Promise<void> => {
-    const ids = await scheduledSessionIds(await harness.listSessions())
-    for (const id of ids) {
-      if (closing) return
-      try {
-        await ensureActiveSession(id)
-      } catch {
-        // One damaged session must not prevent other automations from loading.
-      }
-    }
-  })().catch(() => {
-    // Session discovery is best-effort during startup; opening the panel retries.
+  const scheduledSessionsActivation = resumeScheduledSessions({
+    listIds: async () => scheduledSessionIds(await harness.listSessions()),
+    resume: async (id) => {
+      await ensureActiveSession(id)
+    },
+    isClosing: () => closing,
+    logWarn: (message, error) => {
+      auditLog?.warn(message, { errorKind: error instanceof Error ? error.message : typeof error })
+    },
   })
+
+  // Sessions pin their MCP servers — and therefore their child process trees
+  // (windows-mcp, cua-driver, …) — for as long as they stay open. The desktop
+  // resumes sessions on demand and has no UI that closes them, so a
+  // long-running app accumulates one tree per conversation it has touched.
+  // Reclaim sessions idle past the TTL; the next interaction resumes them
+  // again through `ensureActiveSession`.
+  const sessionReaper = new IdleSessionReaper(
+    {
+      listCandidates: () =>
+        [...activeSessions.entries()]
+          .filter(([, entry]) => !entry.session.isClosed)
+          .map(([sessionId, entry]) => ({ sessionId, lastActivityAt: entry.lastActivityAt })),
+      canReclaim: canReclaimIdleSession,
+      reclaim: reclaimIdleSession,
+    },
+    {
+      logWarn: (message, error) => {
+        auditLog?.warn(message, { errorKind: error instanceof Error ? error.message : typeof error })
+      },
+    },
+  )
+
+  async function canReclaimIdleSession(sessionId: string): Promise<boolean> {
+    if (closing) return false
+    const entry = activeSessions.get(sessionId)
+    if (entry === undefined || entry.session.isClosed) return false
+    // Re-check freshness: IPC may have touched the session after the scan
+    // snapshot that produced this candidate.
+    if (Date.now() - entry.lastActivityAt < sessionReaper.idleTtlMs) return false
+    // A turn waiting on a slow, silent tool emits no events for the whole
+    // call — never reclaim a session with a turn in flight.
+    if (entry.turnActive) return false
+    // An approval/question the user still has to answer pins the session.
+    if (hub.hasPendingForSession(sessionId)) return false
+    // Cron jobs are timers inside the session process: closing it would
+    // silently stop an automation the user configured.
+    if ((await entry.session.listCronJobs()).length > 0) return false
+    // Any non-terminal background work (including awaiting approval).
+    if ((await entry.session.listBackgroundTasks({ activeOnly: true })).length > 0) return false
+    return true
+  }
+
+  async function reclaimIdleSession(sessionId: string): Promise<void> {
+    await teardownSession(sessionId, 'close', async () => {
+      await harness.closeSession(sessionId)
+    })
+    auditLog?.info('desktop critical operation completed', {
+      operation: 'session.reclaim',
+      sessionId,
+    })
+  }
+
+  sessionReaper.start()
 
   // ── Cleanup on window close ─────────────────────────────────────
 
   const cancelAllPendingInteractions = (): void => {
-    pendingApprovals.settleAll(CANCELLED_APPROVAL)
-    pendingQuestions.settleAll(null)
+    hub.settleAll()
   }
 
   // A reload or renderer crash destroys the UI that owns the dialogs. Resolve
   // every reverse-RPC request immediately so agent turns cannot hang forever.
-  const handleNavigation = (_event: Electron.Event, _url: string, _isInPlace: boolean, isMainFrame: boolean): void => {
-    if (isMainFrame) cancelAllPendingInteractions()
+  // In-page navigations (pushState/hash) keep the document and its dialogs
+  // alive, so pending interactions must survive them.
+  // Skip the first document load: scheduled sessions may already have raised
+  // an approval before the renderer finishes mounting.
+  let rendererDocumentReady = false
+  const handleNavigation = (_event: Electron.Event, _url: string, isInPlace: boolean, isMainFrame: boolean): void => {
+    if (isMainFrame && !isInPlace && rendererDocumentReady) cancelAllPendingInteractions()
+  }
+  const handleRendererFinishedLoad = (): void => {
+    if (!rendererDocumentReady) {
+      rendererDocumentReady = true
+      return
+    }
+    cancelAllPendingInteractions()
   }
   const handleRenderProcessGone = (): void => {
     cancelAllPendingInteractions()
@@ -946,8 +1543,9 @@ export function registerAllHandlers(
     }
 
     await scheduledSessionsActivation
+    runStep(() => sessionReaper.stop())
     runStep(() => mainWindow.webContents.removeListener('did-start-navigation', handleNavigation))
-    runStep(() => mainWindow.webContents.removeListener('did-finish-load', cancelAllPendingInteractions))
+    runStep(() => mainWindow.webContents.removeListener('did-finish-load', handleRendererFinishedLoad))
     runStep(() => mainWindow.webContents.removeListener('render-process-gone', handleRenderProcessGone))
     runStep(() => mainWindow.removeListener('closed', handleWindowClosed))
 
@@ -957,10 +1555,9 @@ export function registerAllHandlers(
     }
 
     runStep(cancelAllPendingInteractions)
+    runStep(() => hub.detachSurface('renderer'))
     for (const entry of activeSessions.values()) {
       runStep(entry.unsubscribeEvent)
-      runStep(() => entry.session.setApprovalHandler(undefined))
-      runStep(() => entry.session.setQuestionHandler(undefined))
     }
     activeSessions.clear()
     try {
@@ -969,7 +1566,7 @@ export function registerAllHandlers(
       errors.push(error)
     }
     try {
-      await memoryStore.close()
+      if (ownsMemoryStore) await memoryStoreInstance.close()
     } catch (error) {
       errors.push(error)
     }
@@ -995,9 +1592,39 @@ export function registerAllHandlers(
   }
 
   mainWindow.webContents.on('did-start-navigation', handleNavigation)
-  mainWindow.webContents.on('did-finish-load', cancelAllPendingInteractions)
+  mainWindow.webContents.on('did-finish-load', handleRendererFinishedLoad)
   mainWindow.webContents.on('render-process-gone', handleRenderProcessGone)
   mainWindow.on('closed', handleWindowClosed)
 
-  return { close }
+  return {
+    close,
+    invalidateProviderUsage: () => {
+      providerUsage.invalidate()
+    },
+  }
+}
+
+/** 定位 VSCode 主程序。Windows 上 code 命令是 .cmd，无法安全地 shell-less spawn，直接找 Code.exe。 */
+function resolveVscodeExecutable(): string | null {
+  const candidates: string[] = []
+  const override = process.env['LMCODE_VSCODE_PATH']
+  if (override !== undefined && override.trim().length > 0) candidates.push(override.trim())
+  const localAppData = process.env['LOCALAPPDATA']
+  if (localAppData !== undefined && localAppData.length > 0) {
+    candidates.push(join(localAppData, 'Programs', 'Microsoft VS Code', 'Code.exe'))
+    candidates.push(join(localAppData, 'Programs', 'VSCodium', 'VSCodium.exe'))
+  }
+  for (const programFiles of [process.env['ProgramFiles'], process.env['ProgramFiles(x86)']]) {
+    if (programFiles !== undefined && programFiles.length > 0) {
+      candidates.push(join(programFiles, 'Microsoft VS Code', 'Code.exe'))
+    }
+  }
+  if (process.platform === 'win32' && typeof process.env['USERPROFILE'] === 'string') {
+    // scoop / 自定义安装位置兜底
+    candidates.push(join(process.env['USERPROFILE'], 'scoop', 'apps', 'vscode', 'current', 'Code.exe'))
+  }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  return null
 }

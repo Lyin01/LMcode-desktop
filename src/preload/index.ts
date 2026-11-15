@@ -2,12 +2,17 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type {
   BackgroundTaskInfo,
   CronJobInfo,
+  LmcodeConfig,
   LmcodeConfigPatch,
+  PermissionMode,
   SessionStatus,
 } from '@lmcode-cli/lmcode-sdk'
 import type {
   ApprovalRequestPayload,
   ApprovalResponsePayload,
+  CompactSessionOutcome,
+  DesktopCreateSessionOptions,
+  DesktopNotificationPayload,
   InteractionSettledPayload,
   QuestionRequestPayload,
   QuestionResponsePayload,
@@ -24,17 +29,15 @@ import type {
   DesktopMenuState,
 } from '../shared/menu-types.js'
 import type { GitDiscardScope, GitHunkActionInput } from '../shared/git-types.js'
+import type { ProviderUsageSnapshot } from '../shared/provider-usage-types.js'
+import type { RemoteState } from '../shared/remote-types.js'
 
 // Custom API exposed as window.lmcodeAPI
 const lmcodeAPI = {
   // ── Session management ──────────────────────────────────────────
 
-  createSession: (opts: {
-    workDir: string
-    model?: string
-    thinking?: string
-    permission?: 'yolo' | 'manual' | 'auto'
-  }) => ipcRenderer.invoke('lmcode:createSession', opts),
+  createSession: (opts: DesktopCreateSessionOptions) =>
+    ipcRenderer.invoke('lmcode:createSession', opts),
 
   resumeSession: (id: string) =>
     ipcRenderer.invoke('lmcode:resumeSession', id),
@@ -45,6 +48,9 @@ const lmcodeAPI = {
   exportSession: (id: string) =>
     ipcRenderer.invoke('lmcode:exportSession', id),
 
+  saveTextFile: (input: { readonly suggestedName: string; readonly content: string }) =>
+    ipcRenderer.invoke('lmcode:saveTextFile', input),
+
   renameSession: (id: string, title: string) =>
     ipcRenderer.invoke('lmcode:renameSession', id, title),
 
@@ -52,6 +58,9 @@ const lmcodeAPI = {
 
   selectWorkDirectory: (initialDirectory?: string) =>
     ipcRenderer.invoke('lmcode:selectWorkDirectory', initialDirectory),
+
+  getNoProjectWorkDir: (): Promise<string> =>
+    ipcRenderer.invoke('lmcode:getNoProjectWorkDir'),
 
   // ── Chat ────────────────────────────────────────────────────────
 
@@ -78,7 +87,7 @@ const lmcodeAPI = {
   setThinking: (sessionId: string, level: string) =>
     ipcRenderer.invoke('lmcode:setThinking', sessionId, level),
 
-  setPermission: (sessionId: string, mode: string) =>
+  setPermission: (sessionId: string, mode: PermissionMode) =>
     ipcRenderer.invoke('lmcode:setPermission', sessionId, mode),
 
   createGoal: (sessionId: string, objective: string, replace = false) =>
@@ -98,7 +107,7 @@ const lmcodeAPI = {
   setPlanMode: (sessionId: string, enabled: boolean) =>
     ipcRenderer.invoke('lmcode:setPlanMode', sessionId, enabled),
 
-  compactSession: (sessionId: string, instruction?: string) =>
+  compactSession: (sessionId: string, instruction?: string): Promise<CompactSessionOutcome> =>
     ipcRenderer.invoke('lmcode:compactSession', sessionId, instruction),
 
   undoHistory: (sessionId: string, count = 1) =>
@@ -150,11 +159,32 @@ const lmcodeAPI = {
   removeMcpServer: (sessionId: string, name: string) =>
     ipcRenderer.invoke('lmcode:removeMcpServer', sessionId, name),
 
+  // ── Computer use ────────────────────────────────────────────────
+
+  getComputerUseDriver: () => ipcRenderer.invoke('lmcode:getComputerUseDriver'),
+
+  installComputerUseDriver: () => ipcRenderer.invoke('lmcode:installComputerUseDriver'),
+
+  getComputerUseStatus: (sessionId: string) =>
+    ipcRenderer.invoke('lmcode:getComputerUseStatus', sessionId),
+
+  setComputerUseEnabled: (sessionId: string, enabled: boolean) =>
+    ipcRenderer.invoke('lmcode:setComputerUseEnabled', sessionId, enabled),
+
   // ── Config ──────────────────────────────────────────────────────
 
   getConfig: () => ipcRenderer.invoke('lmcode:getConfig'),
 
+  getProviderUsage: (force = false): Promise<ProviderUsageSnapshot> =>
+    ipcRenderer.invoke('lmcode:getProviderUsage', force),
+
   setConfig: (patch: LmcodeConfigPatch) => ipcRenderer.invoke('lmcode:setConfig', patch),
+
+  removeProvider: (providerId: string): Promise<LmcodeConfig> =>
+    ipcRenderer.invoke('lmcode:removeProvider', providerId),
+
+  removeModel: (modelId: string): Promise<LmcodeConfig> =>
+    ipcRenderer.invoke('lmcode:removeModel', modelId),
 
   // ── File operations ─────────────────────────────────────────────
 
@@ -221,6 +251,33 @@ const lmcodeAPI = {
   stopTerminal: (sessionId: string) =>
     ipcRenderer.invoke('lmcode:stopTerminal', sessionId),
 
+  // ── Remote service ────────────────────────────────────────────────
+
+  getRemoteState: () => ipcRenderer.invoke('lmcode:getRemoteState'),
+
+  setRemoteEnabled: (enabled: boolean) =>
+    ipcRenderer.invoke('lmcode:setRemoteEnabled', enabled),
+
+  setRemotePort: (port: number) =>
+    ipcRenderer.invoke('lmcode:setRemotePort', port),
+
+  regenerateRemoteToken: () =>
+    ipcRenderer.invoke('lmcode:regenerateRemoteToken'),
+
+  getRemoteFirewallStatus: () =>
+    ipcRenderer.invoke('lmcode:getRemoteFirewallStatus'),
+
+  repairRemoteFirewall: () =>
+    ipcRenderer.invoke('lmcode:repairRemoteFirewall'),
+
+  onRemoteStateChanged: (callback: (state: RemoteState) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: RemoteState) => callback(state)
+    ipcRenderer.on('lmcode:remoteStateChanged', handler)
+    return () => {
+      ipcRenderer.removeListener('lmcode:remoteStateChanged', handler)
+    }
+  },
+
   // ── Version ─────────────────────────────────────────────────────
 
   getVersion: () => ipcRenderer.invoke('lmcode:getVersion'),
@@ -228,6 +285,19 @@ const lmcodeAPI = {
   // ── Misc ────────────────────────────────────────────────────────
 
   getHomeDir: () => ipcRenderer.invoke('lmcode:getHomeDir'),
+
+  // 点击对话里的输出文件 / 链接：用系统默认程序打开本地路径，
+  // 或把 https 外链交给系统浏览器；右键菜单提供资源管理器定位与 VSCode 打开。
+
+  openPath: (filePath: string): Promise<string> => ipcRenderer.invoke('lmcode:openPath', filePath),
+
+  openExternal: (url: string): Promise<void> => ipcRenderer.invoke('lmcode:openExternal', url),
+
+  showItemInFolder: (filePath: string): Promise<string> =>
+    ipcRenderer.invoke('lmcode:showItemInFolder', filePath),
+
+  openInVscode: (filePath: string): Promise<string> =>
+    ipcRenderer.invoke('lmcode:openInVscode', filePath),
 
   // ── Event listeners (main → renderer) ───────────────────────────
 
@@ -286,6 +356,12 @@ const lmcodeAPI = {
     ipcRenderer.send('lmcode:updateMenuState', state)
   },
 
+  // ── Desktop notifications ──────────────────────────────────────
+
+  sendDesktopNotification: (payload: DesktopNotificationPayload) => {
+    ipcRenderer.send('lmcode:sendNotification', payload)
+  },
+
   // ── Approval / Question responses ───────────────────────────────
 
   respondApproval: (payload: ApprovalResponsePayload) =>
@@ -311,6 +387,38 @@ const lmcodeAPI = {
 
   getTaskOutput: (sessionId: string, taskId: string) =>
     ipcRenderer.invoke('lmcode:getTaskOutput', sessionId, taskId),
+
+  // ── Purge（会话覆盖段 / 规则库 / 技能）──────────────────────────
+
+  purgeStatus: () => ipcRenderer.invoke('lmcode:purgeStatus'),
+
+  purgeSavePrompt: (text: string) =>
+    ipcRenderer.invoke('lmcode:purgeSavePrompt', text),
+
+  purgeClearPrompt: () => ipcRenderer.invoke('lmcode:purgeClearPrompt'),
+
+  purgeApply: () => ipcRenderer.invoke('lmcode:purgeApply'),
+
+  purgeRevert: (restore: boolean) =>
+    ipcRenderer.invoke('lmcode:purgeRevert', restore),
+
+  purgeSaveRule: (id: string, body: string) =>
+    ipcRenderer.invoke('lmcode:purgeSaveRule', id, body),
+
+  purgeSetRuleEnabled: (id: string, enabled: boolean) =>
+    ipcRenderer.invoke('lmcode:purgeSetRuleEnabled', id, enabled),
+
+  purgeDeleteRule: (id: string) =>
+    ipcRenderer.invoke('lmcode:purgeDeleteRule', id),
+
+  purgeListSkills: () => ipcRenderer.invoke('lmcode:purgeListSkills'),
+
+  purgeImportSkill: () => ipcRenderer.invoke('lmcode:purgeImportSkill'),
+
+  purgeDeleteSkill: (id: string) =>
+    ipcRenderer.invoke('lmcode:purgeDeleteSkill', id),
+
+  purgeReveal: () => ipcRenderer.invoke('lmcode:purgeReveal'),
 
   // ── App control ─────────────────────────────────────────────────
 

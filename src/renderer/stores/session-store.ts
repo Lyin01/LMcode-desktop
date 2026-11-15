@@ -15,6 +15,21 @@ import {
   setStoredThinking,
   type ThinkingEffort,
 } from '@/lib/thinking'
+import {
+  getStoredPermissionPreference,
+  setStoredPermissionPreference,
+} from '@/lib/permission-preference'
+import { buildModelEntries } from '@/lib/models'
+import { createDesktopPromptRequest } from '@/lib/prompt-request'
+import { clearComposerDraft } from '@/lib/composer-drafts'
+import { mergeHydratedHistory } from '@/lib/history'
+import { projectToolResult } from '@/lib/tool-result'
+import { forgetPendingArtifactReports } from '@/lib/artifact-feed'
+import { useConfigStore } from '@/stores/config-store'
+import { useTaskStore } from '@/stores/task-store'
+import { useSubagentStore } from '@/stores/subagent-store'
+import { useGoalStore } from '@/stores/goal-store'
+import { useArtifactsStore } from '@/stores/artifacts-store'
 import type {
   Event,
   TurnEndedEvent,
@@ -30,6 +45,7 @@ import type {
   WarningEvent,
   TurnStepRetryingEvent,
   TurnStepInterruptedEvent,
+  PermissionMode,
 } from '@lmcode-cli/lmcode-sdk'
 
 let msgCounter = 0
@@ -49,7 +65,50 @@ interface SessionSlice {
   messages: Message[]
   isStreaming: boolean
   streamStatus: string | null
+  /**
+   * Where the current step started inside the live assistant message. A retry
+   * rewinds the message to this snapshot so the failed attempt is not rendered
+   * twice next to the retried one.
+   */
+  stepBaseline?: StepBaseline
 }
+
+interface StepBaseline {
+  readonly messageId: string
+  readonly content: number
+  readonly thinking: number
+  readonly toolCallIds: readonly string[]
+}
+
+/**
+ * Transcript-class event types: they feed a session's message stream or its
+ * streaming flags, and only the session's main agent may do that. Sub-agents
+ * share the session's event stream — their events carry their own agentId —
+ * so without this filter a sub-agent's turn would open empty bubbles, patch
+ * the main agent's reply, flip `isStreaming` (unlocking the composer), or
+ * surface its failure as a parent-session error card.
+ *
+ * Session-level events (agent.status.updated, session.meta.updated,
+ * subagent.*, background.task.*, mcp.server.status, compaction.*, …) are NOT
+ * listed here: they always pass through to their stores.
+ */
+const TRANSCRIPT_EVENT_TYPES: ReadonlySet<Event['type']> = new Set([
+  'turn.started',
+  'turn.ended',
+  'turn.step.started',
+  'turn.step.completed',
+  'turn.step.retrying',
+  'turn.step.interrupted',
+  'assistant.delta',
+  'thinking.delta',
+  'hook.result',
+  'tool.call.started',
+  'tool.call.delta',
+  'tool.result',
+  'tool.progress',
+  'error',
+  'warning',
+])
 
 const EMPTY_SLICE: SessionSlice = { messages: [], isStreaming: false, streamStatus: null }
 
@@ -60,6 +119,50 @@ interface BackgroundSessionSlice extends SessionSlice {
 const EMPTY_BACKGROUND_SLICE: BackgroundSessionSlice = {
   ...EMPTY_SLICE,
   unread: false,
+}
+
+/** Strip an attachment down to what the chat UI needs to render its card. */
+export function toDisplayAttachment(attachment: UserAttachment): UserAttachment {
+  return {
+    id: attachment.id,
+    kind: attachment.kind,
+    name: attachment.name,
+    sizeBytes: attachment.sizeBytes,
+    truncated: attachment.truncated,
+    previewUrl: attachment.previewUrl,
+    sourceFormat: attachment.sourceFormat,
+  }
+}
+
+/**
+ * Merge a fresh `listSessions` snapshot with the runtime metadata the store
+ * already accumulated (model, permission, token counters, streaming flag).
+ * A naive remap would reset every surviving session to `manual`/0/not
+ * streaming until the next status event trickles in.
+ */
+export function mergeRefreshedSessions(
+  raw: readonly SessionSummary[],
+  existing: readonly SessionInfo[],
+  thinkingLevel: ThinkingEffort,
+): SessionInfo[] {
+  const byId = new Map(existing.map((session) => [session.id, session]))
+  return raw.map((summary) => {
+    const prior = byId.get(summary.id)
+    return {
+      id: summary.id,
+      title: summary.title,
+      workDir: summary.workDir,
+      createdAt: summary.createdAt,
+      updatedAt: summary.updatedAt,
+      lastPrompt: summary.lastPrompt,
+      model: prior?.model,
+      thinkingLevel: prior?.thinkingLevel ?? thinkingLevel,
+      permission: prior?.permission ?? 'manual',
+      contextTokens: prior?.contextTokens ?? 0,
+      maxContextTokens: prior?.maxContextTokens ?? 128_000,
+      isStreaming: prior?.isStreaming ?? false,
+    }
+  })
 }
 
 /** Replace the last assistant message in `msgs` with `fn(msg)`, returning a new array. */
@@ -84,6 +187,15 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
 
   switch (event.type) {
     case 'turn.started': {
+      const last = msgs.at(-1)
+      if (
+        last?.role === 'assistant' &&
+        last.thinkingState === 'streaming' &&
+        !last.content.trim() &&
+        (last.toolCalls?.length ?? 0) === 0
+      ) {
+        return { ...slice, isStreaming: true, streamStatus: null }
+      }
       const msg: Message = {
         id: nextMsgId(),
         role: 'assistant',
@@ -93,6 +205,20 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
         toolCalls: [],
       }
       return { messages: [...msgs, msg], isStreaming: true, streamStatus: null }
+    }
+
+    case 'turn.step.started': {
+      const last = msgs.at(-1)
+      if (last?.role !== 'assistant') return slice
+      return {
+        ...slice,
+        stepBaseline: {
+          messageId: last.id,
+          content: last.content.length,
+          thinking: last.thinking?.length ?? 0,
+          toolCallIds: (last.toolCalls ?? []).map((toolCall) => toolCall.id),
+        },
+      }
     }
 
     case 'assistant.delta': {
@@ -124,6 +250,7 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
         toolName: ev.name,
         args: JSON.stringify(ev.args, null, 2),
         status: 'running',
+        startedAt: Date.now(),
       }
       return {
         ...slice,
@@ -159,6 +286,10 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
 
     case 'tool.result': {
       const ev = event as ToolResultEvent
+      // Text rides in `result` (it is also what the copy button copies) while
+      // image parts stay in `resultImages`, so a screenshot never lands in the
+      // card body as base64.
+      const projection = projectToolResult(ev.output)
       return {
         ...slice,
         messages: patchLastAssistant(msgs, (m) =>
@@ -170,10 +301,8 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
                     ? {
                         ...tc,
                         status: ev.isError ? ('failed' as const) : ('completed' as const),
-                        result:
-                          typeof ev.output === 'string'
-                            ? ev.output
-                            : JSON.stringify(ev.output, null, 2),
+                        ...projection,
+                        endedAt: Date.now(),
                       }
                     : tc,
                 ),
@@ -255,6 +384,14 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
 
     case 'error': {
       const ev = event as ErrorEvent
+      const lastMessage = msgs.at(-1)
+      if (
+        lastMessage?.role === 'system' &&
+        lastMessage.variant === 'error' &&
+        lastMessage.content === `回合失败：${ev.message}`
+      ) {
+        return slice
+      }
       return {
         messages: [
           ...msgs,
@@ -266,13 +403,19 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
             timestamp: Date.now(),
           },
         ],
-        isStreaming: false,
-        streamStatus: null,
+        // Keep the turn marked live until turn.ended. Clearing streaming here
+        // lets the queue drain into a session that may still be busy.
+        isStreaming: slice.isStreaming,
+        streamStatus: ev.retryable ? `出错了：${ev.message}` : slice.streamStatus,
       }
     }
 
     case 'warning': {
       const ev = event as WarningEvent
+      const message =
+        ev.code === 'post_write_review_limit_reached'
+          ? '本轮自动审查已达到上限；后续文件操作可继续，仅跳过额外自动审查。'
+          : `提示：${ev.message}`
       return {
         ...slice,
         messages: [
@@ -281,7 +424,7 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
             id: nextMsgId(),
             role: 'system',
             variant: 'notice',
-            content: `提示：${ev.message}`,
+            content: message,
             timestamp: Date.now(),
           },
         ],
@@ -290,8 +433,22 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
 
     case 'turn.step.retrying': {
       const ev = event as TurnStepRetryingEvent
+      const baseline = slice.stepBaseline
+      const last = msgs.at(-1)
+      const messages =
+        baseline !== undefined && last?.role === 'assistant' && last.id === baseline.messageId
+          ? patchLastAssistant(msgs, (message) => ({
+              ...message,
+              content: message.content.slice(0, baseline.content),
+              thinking: message.thinking?.slice(0, baseline.thinking),
+              toolCalls: (message.toolCalls ?? []).filter((toolCall) =>
+                baseline.toolCallIds.includes(toolCall.id),
+              ),
+            }))
+          : msgs
       return {
         ...slice,
+        messages,
         streamStatus: `网络/模型异常，正在重试（${ev.nextAttempt}/${ev.maxAttempts}）…${
           ev.errorMessage ? ` ${ev.errorMessage}` : ''
         }`,
@@ -308,34 +465,81 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
   }
 }
 
+/**
+ * Where a brand-new session should live when the welcome screen submits its
+ * first message: an explicit project directory, or the main-process
+ * no-project sentinel workspace.
+ */
+export type NewSessionTarget =
+  | { readonly kind: 'project'; readonly workDir: string }
+  | { readonly kind: 'no-project' }
+
 export interface SessionStore {
   currentSessionId: string | null
   sessions: SessionInfo[]
+  /**
+   * Main-process sentinel directory backing "不在项目中工作" sessions. Loaded
+   * once at startup via IPC; null until then (nothing is treated as sentinel).
+   */
+  noProjectWorkDir: string | null
   // ── Active (in-view) session slice ──
   messages: Message[]
   isStreaming: boolean
   /** Transient status line shown while streaming (e.g. retry / interrupt notices). */
   streamStatus: string | null
+  /** Live-step snapshot backing the retry rewind; null when no step is active. */
+  stepBaseline: StepBaseline | null
   /** Parked slices for sessions that are not in view but may still be streaming. */
   bg: Record<string, BackgroundSessionSlice>
 
   model: string
   thinkingLevel: ThinkingEffort
-  permission: string
+  /** Persisted app-wide default; also applied to the active session when changed. */
+  permissionPreference: PermissionMode
+  /** Permission mode currently reported for the active session. */
+  permission: PermissionMode
   contextTokens: number
   maxContextTokens: number
   usage: TokenUsageSummary | undefined
 
   pendingInteractions: PendingInteraction[]
   messageQueue: Record<string, QueuedUserMessage[]>
+  /**
+   * Sessions whose on-disk history has already been merged into the live
+   * view. Guards the backfill so a slow `getSessionHistory` can't be dropped
+   * just because the user typed first, and can't be applied twice.
+   */
+  hydratedSessions: Record<string, boolean>
 
   setSessions: (sessions: SessionInfo[]) => void
+  setNoProjectWorkDir: (workDir: string) => void
   removeDeletedSession: (deletedId: string, remaining: SessionInfo[]) => void
   selectSession: (id: string) => void
-  createSession: (workDir?: string) => Promise<void>
+  /**
+   * Leave the current session and return to the welcome screen. The session
+   * keeps living (and streaming) in the background slice, exactly as if the
+   * user had switched to another session.
+   */
+  clearCurrentSession: () => void
+  createSession: (workDir?: string, options?: { noProject?: boolean }) => Promise<void>
+  /**
+   * Welcome-screen entry point: create a session for the chosen target, then
+   * queue the first message. The message rides the normal send pipeline — the
+   * composer's queue drain in `useSession` ships it as soon as the new session
+   * mounts, so creation always settles before anything is sent.
+   */
+  startSessionWithMessage: (
+    target: NewSessionTarget,
+    text: string,
+    attachments?: readonly UserAttachment[],
+  ) => Promise<void>
   adoptSession: (summary: SessionSummary) => void
   addMessage: (msg: Message) => void
-  addMessageToSession: (sessionId: string, msg: Message) => void
+  addMessageToSession: (
+    sessionId: string,
+    msg: Message,
+    options?: { markUnread?: boolean },
+  ) => void
   setMessages: (msgs: Message[]) => void
   setMessagesForSession: (sessionId: string, msgs: Message[]) => void
   updateLastAssistantMessage: (updates: Partial<Message>) => void
@@ -350,6 +554,8 @@ export interface SessionStore {
   setThinkingPreference: (level: ThinkingEffort) => Promise<void>
   applyThinkingPreference: (sessionId: string) => Promise<void>
   hydrateThinkingPreference: () => void
+  setPermissionPreference: (permission: PermissionMode) => Promise<void>
+  applyPermissionPreference: (sessionId: string) => Promise<void>
 
   enqueuePendingInteraction: (interaction: PendingInteraction) => void
   completePendingInteraction: (requestId: string) => void
@@ -364,6 +570,19 @@ export interface SessionStore {
   removeQueuedMessage: (sessionId: string, messageId: string) => void
   moveQueuedMessage: (sessionId: string, messageId: string, direction: -1 | 1) => void
   shiftQueuedMessage: (sessionId: string) => QueuedUserMessage | undefined
+  /**
+   * Single-owner queue drain: sends the oldest queued message for a session
+   * once that session is idle, then re-schedules itself when the turn ends.
+   * Works for background sessions too, and is reentrant-safe across any
+   * number of mounted hooks.
+   */
+  drainMessageQueue: (sessionId: string) => void
+  /**
+   * Merge a session's persisted history ahead of whatever live messages
+   * already accumulated (in view or in its background slice). No-ops for
+   * sessions that were already hydrated.
+   */
+  hydrateSessionHistory: (sessionId: string, history: Message[]) => void
 }
 
 function createNewSession(sessionId: string, overrides?: Partial<SessionInfo>): SessionInfo {
@@ -382,53 +601,123 @@ function createNewSession(sessionId: string, overrides?: Partial<SessionInfo>): 
   }
 }
 
+/**
+ * Sessions with a queued send currently in flight. Lives outside the store
+ * state: it guards against reentrant drains within the same tick, so it must
+ * not wait for a React commit (or a second hook instance) to take effect.
+ */
+const sessionSendInFlight = new Set<string>()
+const forgottenSessions = new Set<string>()
+
+/** True when composer send or queue drain already owns this session's outbound turn. */
+export function tryBeginSessionSend(sessionId: string): boolean {
+  if (sessionSendInFlight.has(sessionId)) return false
+  sessionSendInFlight.add(sessionId)
+  return true
+}
+
+export function endSessionSend(sessionId: string): void {
+  sessionSendInFlight.delete(sessionId)
+}
+
+/**
+ * After the user hits stop, queued follow-ups must stay parked until they
+ * enqueue or send again. Otherwise `turn.ended` (cancelled) looks idle and
+ * the drain immediately starts the next turn.
+ */
+const pausedQueueSessions = new Set<string>()
+
+export function pauseQueuedDrain(sessionId: string): void {
+  pausedQueueSessions.add(sessionId)
+}
+
+export function resumeQueuedDrain(sessionId: string): void {
+  pausedQueueSessions.delete(sessionId)
+}
+
+export function isQueueDrainPaused(sessionId: string): boolean {
+  return pausedQueueSessions.has(sessionId)
+}
+
+const lastTurnEndReasons = new Map<string, TurnEndedEvent['reason']>()
+
+export function lastTurnEndReason(sessionId: string): TurnEndedEvent['reason'] | undefined {
+  return lastTurnEndReasons.get(sessionId)
+}
+
+/**
+ * Single-flight latch for `startSessionWithMessage`. Module-level (like
+ * `sessionSendInFlight`) so it takes effect synchronously, before any React
+ * commit or IPC await can interleave a second call.
+ */
+let startSessionInFlight = false
+
+const initialPermissionPreference = getStoredPermissionPreference()
+
 export const useSessionStore = create<SessionStore>((set, get) => ({
   currentSessionId: null,
   sessions: [],
+  noProjectWorkDir: null,
   messages: [],
   isStreaming: false,
   streamStatus: null,
+  stepBaseline: null,
   bg: {},
 
   model: '',
   thinkingLevel: DEFAULT_THINKING_EFFORT,
-  permission: 'manual',
+  permissionPreference: initialPermissionPreference,
+  permission: initialPermissionPreference,
   contextTokens: 0,
   maxContextTokens: 128000,
   usage: undefined,
 
   pendingInteractions: [],
   messageQueue: {},
+  hydratedSessions: {},
 
-  setSessions: (sessions) => set({ sessions }),
+  setSessions: (sessions) => {
+    set({ sessions: sessions.filter((session) => !forgottenSessions.has(session.id)) })
+  },
 
-  removeDeletedSession: (deletedId, remaining) =>
+  setNoProjectWorkDir: (workDir) => set({ noProjectWorkDir: workDir }),
+
+  removeDeletedSession: (deletedId, remaining) => {
+    pausedQueueSessions.delete(deletedId)
+    sessionSendInFlight.delete(deletedId)
+    lastTurnEndReasons.delete(deletedId)
+    forgottenSessions.add(deletedId)
+    const listed = remaining.filter((session) => session.id !== deletedId)
     set((state) => {
       const bg = { ...state.bg }
       const messageQueue = { ...state.messageQueue }
+      const hydratedSessions = { ...state.hydratedSessions }
       const pendingInteractions = state.pendingInteractions.filter(
         (interaction) => interaction.payload.sessionId !== deletedId,
       )
       delete bg[deletedId]
       delete messageQueue[deletedId]
+      delete hydratedSessions[deletedId]
 
       if (state.currentSessionId !== deletedId) {
-        return { sessions: remaining, bg, messageQueue, pendingInteractions }
+        return { sessions: listed, bg, messageQueue, hydratedSessions, pendingInteractions }
       }
 
-      const next = remaining[0]
+      const next = listed[0]
       if (!next) {
         return {
-          sessions: remaining,
+          sessions: listed,
           bg,
           messageQueue,
+          hydratedSessions,
           pendingInteractions,
           currentSessionId: null,
           messages: [],
           isStreaming: false,
           streamStatus: null,
+          stepBaseline: null,
           model: '',
-          permission: 'manual',
+          permission: state.permissionPreference,
           contextTokens: 0,
           maxContextTokens: 128000,
           usage: undefined,
@@ -438,21 +727,34 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       const restored = bg[next.id]
       delete bg[next.id]
       return {
-        sessions: remaining,
+        sessions: listed,
         bg,
         messageQueue,
+        hydratedSessions,
         pendingInteractions,
         currentSessionId: next.id,
         messages: restored?.messages ?? [],
         isStreaming: restored?.isStreaming ?? false,
         streamStatus: restored?.streamStatus ?? null,
+        stepBaseline: restored?.stepBaseline ?? null,
         model: next.model ?? '',
         permission: next.permission,
         contextTokens: next.contextTokens,
         maxContextTokens: next.maxContextTokens,
         usage: next.usage,
       }
-    }),
+    })
+    // The deleted session's background tasks and subagents die with it;
+    // drop their records so the panels don't keep showing zombies. Its
+    // unsent composer draft goes too — otherwise it would linger in memory
+    // for the rest of the renderer's lifetime.
+    useTaskStore.getState().removeBySession(deletedId)
+    useSubagentStore.getState().removeBySession(deletedId)
+    useGoalStore.getState().removeBySession(deletedId)
+    useArtifactsStore.getState().removeBySession(deletedId)
+    forgetPendingArtifactReports(deletedId)
+    clearComposerDraft(deletedId)
+  },
 
   selectSession: (id) => {
     const state = get()
@@ -468,6 +770,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         messages: state.messages,
         isStreaming: state.isStreaming,
         streamStatus: state.streamStatus,
+        stepBaseline: state.stepBaseline ?? undefined,
         unread: false,
       }
     }
@@ -480,6 +783,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       messages: restored?.messages ?? [],
       isStreaming: restored?.isStreaming ?? false,
       streamStatus: restored?.streamStatus ?? null,
+      stepBaseline: restored?.stepBaseline ?? null,
       model: session.model ?? '',
       thinkingLevel: get().thinkingLevel,
       permission: session.permission,
@@ -489,27 +793,100 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     })
   },
 
-  createSession: async (requestedWorkDir) => {
+  clearCurrentSession: () => {
+    const state = get()
+    if (state.currentSessionId === null) return
+    // Park the session we're leaving so its in-flight stream keeps
+    // accumulating and is restored intact when the user comes back.
+    const bg = { ...state.bg }
+    bg[state.currentSessionId] = {
+      messages: state.messages,
+      isStreaming: state.isStreaming,
+      streamStatus: state.streamStatus,
+      stepBaseline: state.stepBaseline ?? undefined,
+      unread: false,
+    }
+    set({
+      bg,
+      currentSessionId: null,
+      messages: [],
+      isStreaming: false,
+      streamStatus: null,
+      stepBaseline: null,
+      model: '',
+      permission: state.permissionPreference,
+      contextTokens: 0,
+      maxContextTokens: 128000,
+    })
+  },
+
+  createSession: async (requestedWorkDir, options) => {
     try {
+      const noProject = options?.noProject === true
       let workDir = requestedWorkDir?.trim()
-      if (!workDir) {
+      if (!noProject && !workDir) {
         const current = get().sessions.find((session) => session.id === get().currentSessionId)
         workDir = await window.lmcodeAPI.selectWorkDirectory(current?.workDir)
       }
-      if (!workDir) return
+      if (!noProject && !workDir) return
 
-      const thinkingLevel = get().thinkingLevel
+      const state = get()
+      // A fresh session inherits the model of whatever session was current,
+      // which is '' on the welcome screen. Fall back to the configured
+      // default model, then to any configured model, so a new conversation
+      // never starts without a model and fails its first turn.
+      const config = useConfigStore.getState().config
+      const fallbackModel = config
+        ? config.defaultModel?.trim() || buildModelEntries(config)[0]?.id || ''
+        : ''
+      const model = state.model.trim() || fallbackModel
+      const permission = state.permissionPreference
       const summary = await window.lmcodeAPI.createSession({
-        workDir,
-        thinking: thinkingLevel,
+        // The main process resolves the no-project sentinel directory itself;
+        // the renderer never supplies a path for it.
+        workDir: noProject ? undefined : workDir,
+        noProject: noProject || undefined,
+        model: model || undefined,
+        thinking: state.thinkingLevel,
+        permission,
       })
       get().adoptSession(summary)
     } catch (err) {
       console.error('Failed to create session:', err)
+      throw err
+    }
+  },
+
+  startSessionWithMessage: async (target, text, attachments = []) => {
+    // Store-level single-flight: the welcome screen also guards with its own
+    // `starting` state, but a future caller without it must not be able to
+    // race creation into two sessions.
+    if (startSessionInFlight) {
+      console.warn('startSessionWithMessage already in flight; ignoring concurrent call')
+      return
+    }
+    startSessionInFlight = true
+    try {
+      if (target.kind === 'no-project') {
+        await get().createSession(undefined, { noProject: true })
+      } else {
+        await get().createSession(target.workDir)
+      }
+      const sessionId = get().currentSessionId
+      if (sessionId === null) throw new Error('无法创建会话')
+      const normalized = text.trim()
+      if (!normalized && attachments.length === 0) return
+      // The message rides the normal send pipeline: enqueueing triggers the
+      // store-level queue drain, which ships it as soon as the (idle) session
+      // is ready — creation always settles before anything is sent.
+      get().enqueueMessage(sessionId, normalized, attachments)
+    } finally {
+      startSessionInFlight = false
     }
   },
 
   adoptSession: (summary) => {
+    forgottenSessions.delete(summary.id)
     const state = get()
     const newSession = createNewSession(summary.id, {
       title: summary.title,
@@ -518,7 +895,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       updatedAt: summary.updatedAt,
       model: state.model,
       thinkingLevel: state.thinkingLevel,
-      permission: state.permission,
+      permission: state.permissionPreference,
     })
     set((current) => {
       const bg = { ...current.bg }
@@ -537,6 +914,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           newSession,
           ...current.sessions.filter((session) => session.id !== summary.id),
         ],
+        // A freshly adopted session has no on-disk history to backfill;
+        // marking it hydrated keeps the backfill from duplicating its
+        // first turn once that turn is persisted.
+        hydratedSessions: { ...current.hydratedSessions, [summary.id]: true },
         currentSessionId: summary.id,
         messages: [],
         isStreaming: false,
@@ -552,8 +933,12 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   addMessage: (msg) => set((state) => ({ messages: [...state.messages, msg] })),
 
-  addMessageToSession: (sessionId, msg) =>
+  addMessageToSession: (sessionId, msg, options) =>
     set((state) => {
+      if (state.sessions.some((session) => session.id === sessionId)) {
+        forgottenSessions.delete(sessionId)
+      }
+      if (forgottenSessions.has(sessionId)) return state
       if (state.currentSessionId === sessionId) {
         return { messages: [...state.messages, msg] }
       }
@@ -564,7 +949,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           [sessionId]: {
             ...previous,
             messages: [...previous.messages, msg],
-            unread: true,
+            unread: options?.markUnread ?? true,
           },
         },
       }
@@ -574,6 +959,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   setMessagesForSession: (sessionId, msgs) =>
     set((state) => {
+      if (state.sessions.some((session) => session.id === sessionId)) {
+        forgottenSessions.delete(sessionId)
+      }
+      if (forgottenSessions.has(sessionId)) return state
       if (state.currentSessionId === sessionId) return { messages: msgs }
       const previous = state.bg[sessionId] ?? EMPTY_BACKGROUND_SLICE
       return {
@@ -600,6 +989,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   setSessionStreaming: (sessionId, val) =>
     set((state) => {
+      if (forgottenSessions.has(sessionId)) return state
       if (state.currentSessionId === sessionId) {
         return {
           isStreaming: val,
@@ -628,6 +1018,25 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     })),
 
   handleEvent: (sessionId, event) => {
+    // Sub-agents emit into the same session stream under their own agentId
+    // ('main' is the primary agent). Drop their transcript-class traffic so
+    // it can't pollute the parent's message flow; session-level events still
+    // pass through, and events without an agentId (older main processes) are
+    // treated as main for backward compatibility.
+    if (
+      event.agentId !== undefined &&
+      event.agentId !== 'main' &&
+      TRANSCRIPT_EVENT_TYPES.has(event.type)
+    ) {
+      return
+    }
+
+    if (event.type === 'turn.ended') {
+      const ended = event as TurnEndedEvent
+      lastTurnEndReasons.set(sessionId, ended.reason)
+      if (ended.reason === 'cancelled') pausedQueueSessions.add(sessionId)
+    }
+
     // ── Session-scoped status/meta: update the sessions list (and the active
     // scalars when it's the in-view session), regardless of which tab is open.
     if (event.type === 'agent.status.updated') {
@@ -657,25 +1066,73 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       return
     }
 
-    // ── Streaming content events: route to the in-view slice or the session's
-    // background buffer so off-screen tasks keep building up their reply.
-    const state = get()
-    if (sessionId === state.currentSessionId) {
-      const next = reduceMessageEvent(
-        { messages: state.messages, isStreaming: state.isStreaming, streamStatus: state.streamStatus },
-        event,
-      )
-      set({ messages: next.messages, isStreaming: next.isStreaming, streamStatus: next.streamStatus })
-    } else {
+    // Activity (sidebar ordering) and transcript reduce used to be two `set`
+    // calls on turn start/end, and unhandled session-level events (compaction,
+    // MCP status, background-task ticks) still published an identical slice.
+    // One reducer keeps React from double-rendering and lets the queue drain
+    // skip no-op publications.
+    const isTurnBoundary = event.type === 'turn.started' || event.type === 'turn.ended'
+    const listedStreaming = event.type === 'turn.started'
+
+    set((state) => {
+      const sessions = isTurnBoundary
+        ? state.sessions.map((session) =>
+            session.id === sessionId
+              ? { ...session, updatedAt: Date.now(), isStreaming: listedStreaming }
+              : session,
+          )
+        : state.sessions
+
+      if (sessionId === state.currentSessionId) {
+        const next = reduceMessageEvent(
+          {
+            messages: state.messages,
+            isStreaming: state.isStreaming,
+            streamStatus: state.streamStatus,
+            stepBaseline: state.stepBaseline ?? undefined,
+          },
+          event,
+        )
+        if (
+          !isTurnBoundary &&
+          next.messages === state.messages &&
+          next.isStreaming === state.isStreaming &&
+          next.streamStatus === state.streamStatus &&
+          (next.stepBaseline ?? null) === state.stepBaseline
+        ) {
+          return state
+        }
+        return {
+          sessions,
+          messages: next.messages,
+          isStreaming: next.isStreaming,
+          streamStatus: next.streamStatus,
+          stepBaseline: next.stepBaseline ?? null,
+        }
+      }
+
+      const listed = state.sessions.some((session) => session.id === sessionId)
+      // Deleted ids stay dropped. Unknown ids (cron resume before the session
+      // list hydrates) park in the background slice instead of vanishing.
+      if (!listed && forgottenSessions.has(sessionId)) {
+        return isTurnBoundary ? { sessions } : state
+      }
       const prev = state.bg[sessionId] ?? EMPTY_BACKGROUND_SLICE
       const next = reduceMessageEvent(prev, event)
-      if (next !== prev) {
-        set({ bg: { ...state.bg, [sessionId]: { ...next, unread: true } } })
+      if (next === prev) {
+        return isTurnBoundary ? { sessions } : state
       }
-    }
+      return {
+        sessions,
+        bg: {
+          ...state.bg,
+          [sessionId]: { ...next, unread: true },
+        },
+      }
+    })
   },
 
-  clearMessages: () => set({ messages: [] }),
+  clearMessages: () => set({ messages: [], stepBaseline: null }),
 
   isSessionStreaming: (id) => {
     const s = get()
@@ -684,15 +1141,16 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   setThinkingPreference: async (level) => {
-    setStoredThinking(level)
     const sessionId = get().currentSessionId
+    if (sessionId !== null) await window.lmcodeAPI.setThinking(sessionId, level)
+
+    setStoredThinking(level)
     set((state) => ({
       thinkingLevel: level,
       sessions: state.sessions.map((session) =>
         session.id === sessionId ? { ...session, thinkingLevel: level } : session,
       ),
     }))
-    if (sessionId !== null) await window.lmcodeAPI.setThinking(sessionId, level)
   },
 
   applyThinkingPreference: async (sessionId) => {
@@ -701,6 +1159,31 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   hydrateThinkingPreference: () => {
     set({ thinkingLevel: getStoredThinking() })
+  },
+
+  setPermissionPreference: async (permission) => {
+    const sessionId = get().currentSessionId
+    if (sessionId !== null) await window.lmcodeAPI.setPermission(sessionId, permission)
+
+    setStoredPermissionPreference(permission)
+    set((state) => ({
+      permissionPreference: permission,
+      ...(state.currentSessionId === sessionId ? { permission } : {}),
+      sessions: state.sessions.map((session) =>
+        session.id === sessionId ? { ...session, permission } : session,
+      ),
+    }))
+  },
+
+  applyPermissionPreference: async (sessionId) => {
+    const permission = get().permissionPreference
+    await window.lmcodeAPI.setPermission(sessionId, permission)
+    set((state) => ({
+      ...(state.currentSessionId === sessionId ? { permission } : {}),
+      sessions: state.sessions.map((session) =>
+        session.id === sessionId ? { ...session, permission } : session,
+      ),
+    }))
   },
 
   enqueuePendingInteraction: (interaction) =>
@@ -716,10 +1199,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     }),
 
   completePendingInteraction: (requestId) =>
-    set((state) => {
-      if (state.pendingInteractions[0]?.payload.requestId !== requestId) return state
-      return { pendingInteractions: state.pendingInteractions.slice(1) }
-    }),
+    set((state) => ({
+      pendingInteractions: state.pendingInteractions.filter(
+        (interaction) => interaction.payload.requestId !== requestId,
+      ),
+    })),
 
   discardPendingInteraction: (requestId) =>
     set((state) => ({
@@ -729,6 +1213,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     })),
 
   enqueueMessage: (sessionId, text, attachments = []) => {
+    if (forgottenSessions.has(sessionId)) return ''
+    pausedQueueSessions.delete(sessionId)
     queuedMessageCounter += 1
     const id = `queued_${Date.now()}_${queuedMessageCounter}`
     const message: QueuedUserMessage = {
@@ -792,4 +1278,152 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     }))
     return message
   },
+
+  drainMessageQueue: (sessionId) => {
+    const state = get()
+    if (pausedQueueSessions.has(sessionId)) return
+    if (!state.sessions.some((session) => session.id === sessionId)) return
+    if (state.isSessionStreaming(sessionId)) return
+    if ((state.messageQueue[sessionId]?.length ?? 0) === 0) return
+    if (!tryBeginSessionSend(sessionId)) return
+
+    // Skip entries that carry no content at all.
+    let next = get().shiftQueuedMessage(sessionId)
+    while (next && !next.text.trim() && next.attachments.length === 0) {
+      next = get().shiftQueuedMessage(sessionId)
+    }
+    if (!next) {
+      endSessionSend(sessionId)
+      return
+    }
+    void deliverQueuedMessage(sessionId, next.text, next.attachments).finally(() => {
+      endSessionSend(sessionId)
+      // The turn this send kicked off ends later (turn.ended flips
+      // isStreaming, which re-triggers the drain via the subscription
+      // below). Kick once more here in case it ended before we unparked.
+      scheduleQueueDrain()
+    })
+  },
+
+  hydrateSessionHistory: (sessionId, history) =>
+    set((state) => {
+      // A backfill for a session deleted while getSessionHistory was in
+      // flight must not resurrect a ghost background slice or re-mark it
+      // hydrated — removeDeletedSession just cleaned both up. Same guard as
+      // the streaming-event path in handleEvent.
+      if (!state.sessions.some((session) => session.id === sessionId)) return state
+      if (state.hydratedSessions[sessionId]) return state
+      const hydratedSessions = { ...state.hydratedSessions, [sessionId]: true }
+      if (history.length === 0) return { hydratedSessions }
+      // Prepend history, dropping any suffix that already landed live (the
+      // prompt may have persisted before getSessionHistory resolved).
+      if (state.currentSessionId === sessionId) {
+        return {
+          hydratedSessions,
+          messages: mergeHydratedHistory(history, state.messages),
+        }
+      }
+      const previous = state.bg[sessionId] ?? EMPTY_BACKGROUND_SLICE
+      return {
+        hydratedSessions,
+        bg: {
+          ...state.bg,
+          [sessionId]: {
+            ...previous,
+            messages: mergeHydratedHistory(history, previous.messages),
+          },
+        },
+      }
+    }),
 }))
+
+/** Send one queued message through the same pipeline the composer uses. */
+async function deliverQueuedMessage(
+  sessionId: string,
+  text: string,
+  attachments: readonly UserAttachment[],
+): Promise<void> {
+  const store = useSessionStore.getState()
+  store.addMessageToSession(
+    sessionId,
+    {
+      id: nextMsgId(),
+      role: 'user',
+      content: text,
+      attachments: attachments.map(toDisplayAttachment),
+      timestamp: Date.now(),
+    },
+    // The user sent this message themselves — a background session must not
+    // raise its unread badge for it. The assistant's reply (via handleEvent)
+    // still marks the session unread.
+    { markUnread: false },
+  )
+  store.setSessionStreaming(sessionId, true)
+  try {
+    await window.lmcodeAPI.sendMessage(
+      sessionId,
+      createDesktopPromptRequest(text, attachments),
+    )
+  } catch (err) {
+    console.error('Failed to send queued message:', err)
+    const message = err instanceof Error ? err.message : String(err)
+    const current = useSessionStore.getState()
+    current.addMessageToSession(sessionId, {
+      id: nextMsgId(),
+      role: 'system',
+      variant: 'error',
+      content: `发送失败：${message}`,
+      timestamp: Date.now(),
+    })
+    current.setSessionStreaming(sessionId, false)
+  }
+}
+
+/**
+ * Re-evaluate every session's queue on the next microtask. Deferred so the
+ * store subscription never runs drains reentrantly inside a `set`.
+ */
+function scheduleQueueDrain(): void {
+  queueMicrotask(() => {
+    const state = useSessionStore.getState()
+    for (const sessionId of Object.keys(state.messageQueue)) {
+      if ((state.messageQueue[sessionId]?.length ?? 0) > 0) {
+        state.drainMessageQueue(sessionId)
+      }
+    }
+  })
+}
+
+/**
+ * Drain only cares about queue occupancy, listed sessions, and whether a
+ * session is busy. Streaming text deltas used to fire this on every batch
+ * (one store publication → one microtask that walked every queue).
+ */
+function queueDrainSignature(state: SessionStore): string {
+  const queued: string[] = []
+  for (const [sessionId, queue] of Object.entries(state.messageQueue)) {
+    const length = queue?.length ?? 0
+    if (length > 0) queued.push(`${sessionId}:${length}`)
+  }
+  queued.sort()
+  const streaming: string[] = []
+  if (state.currentSessionId && state.isStreaming) streaming.push(state.currentSessionId)
+  for (const [sessionId, slice] of Object.entries(state.bg)) {
+    if (slice.isStreaming) streaming.push(sessionId)
+  }
+  streaming.sort()
+  const listed = state.sessions.map((session) => session.id).join(',')
+  return `${listed}|${queued.join(',')}|${streaming.join(',')}`
+}
+
+let lastQueueDrainSignature = queueDrainSignature(useSessionStore.getState())
+
+// The queue drain has exactly one owner — the store itself. Enqueue, turn.ended
+// flipping a session idle, cancel, and deletion still change the signature and
+// give every session's queue a chance to advance, in view or in the background.
+useSessionStore.subscribe((state) => {
+  const next = queueDrainSignature(state)
+  if (next === lastQueueDrainSignature) return
+  lastQueueDrainSignature = next
+  scheduleQueueDrain()
+})

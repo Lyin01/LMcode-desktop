@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module'
 import { resolve, relative, delimiter, dirname, join } from 'node:path'
-import { existsSync, rmSync, mkdirSync, cpSync, realpathSync } from 'node:fs'
+import { existsSync, rmSync, mkdirSync, cpSync, realpathSync, writeFileSync } from 'node:fs'
 import { execSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
@@ -8,7 +8,17 @@ import { build } from 'esbuild'
 const ROOT = resolve(import.meta.dirname, '..')
 const OUT_MAIN_DIR = resolve(ROOT, 'out/main')
 const OUT_PRELOAD_DIR = resolve(ROOT, 'out/preload')
+const OUT_REMOTE_DIR = resolve(ROOT, 'out/remote-app')
 const VENDOR_DIR = resolve(ROOT, 'out/vendor')
+
+async function buildAndWrite(options) {
+  const result = await build({ ...options, write: false })
+  for (const file of result.outputFiles) {
+    mkdirSync(dirname(file.path), { recursive: true })
+    writeFileSync(file.path, file.contents)
+  }
+  return result
+}
 function resolveVendorPackage(spec, name, relDist, relAssets) {
   const monoMap = {
     '@lmcode-cli/lmcode-sdk': {
@@ -115,10 +125,40 @@ async function vendorPlaywrightRuntime() {
   }
 }
 
+/**
+ * pdf.js powers PDF text extraction and is loaded lazily from `out/vendor/pdfjs`
+ * (dynamic import), so it ships as plain files instead of being bundled into
+ * main. The `.min.mjs` build imports its fake worker as `./pdf.worker.mjs`,
+ * which is why the minified worker is copied under that exact name.
+ */
+function vendorPdfjs() {
+  const localRequire = createRequire(join(ROOT, 'package.json'))
+  let packageDirectory
+  try {
+    packageDirectory = dirname(localRequire.resolve('pdfjs-dist/package.json'))
+  } catch (err) {
+    throw new Error(`Cannot resolve pdfjs-dist: ${err.message}`)
+  }
+  const destination = join(VENDOR_DIR, 'pdfjs')
+  console.log('> vendor pdfjs-dist')
+  mkdirSync(destination, { recursive: true })
+  cpSync(join(packageDirectory, 'legacy/build/pdf.min.mjs'), join(destination, 'pdf.min.mjs'))
+  cpSync(
+    join(packageDirectory, 'legacy/build/pdf.worker.min.mjs'),
+    join(destination, 'pdf.worker.mjs'),
+  )
+  cpSync(join(packageDirectory, 'cmaps'), join(destination, 'cmaps'), { recursive: true })
+  cpSync(join(packageDirectory, 'standard_fonts'), join(destination, 'standard_fonts'), {
+    recursive: true,
+  })
+  cpSync(join(packageDirectory, 'LICENSE'), join(destination, 'LICENSE'))
+}
+
 async function vendorAll() {
   rmSync(VENDOR_DIR, { recursive: true, force: true })
   mkdirSync(VENDOR_DIR, { recursive: true })
   await vendorPlaywrightRuntime()
+  vendorPdfjs()
   for (const v of VENDOR) {
     if (!existsSync(v.distEntry)) {
       throw new Error(
@@ -129,7 +169,7 @@ async function vendorAll() {
     mkdirSync(outDir, { recursive: true })
     const outFile = join(outDir, 'index.mjs')
     console.log(`> vendor ${v.spec}`)
-    await build({
+    await buildAndWrite({
       entryPoints: [v.distEntry],
       bundle: true,
       platform: 'node',
@@ -204,7 +244,7 @@ await vendorAll()
 
 // 2. Build main (workspace packages redirected to their vendored bundle).
 console.log('> esbuild main')
-await build({
+await buildAndWrite({
   entryPoints: [resolve(ROOT, 'src/main/index.ts')],
   bundle: true,
   platform: 'node',
@@ -225,7 +265,7 @@ await build({
 // 3. Build preload
 console.log('> esbuild preload')
 rmSync(OUT_PRELOAD_DIR, { recursive: true, force: true })
-await build({
+await buildAndWrite({
   entryPoints: [resolve(ROOT, 'src/preload/index.ts')],
   bundle: true,
   platform: 'node',
@@ -246,6 +286,29 @@ execSync('vite build --config vite.renderer.config.ts', {
   stdio: 'inherit',
   env: { ...process.env, PATH: BIN_PATH },
 })
+
+// 5. Build the built-in mobile page served by the remote service. The main
+// process serves this directory over HTTP (`out/remote-app/`), so scanning the
+// pairing QR on a phone opens a working client.
+console.log('> esbuild remote app')
+rmSync(OUT_REMOTE_DIR, { recursive: true, force: true })
+mkdirSync(OUT_REMOTE_DIR, { recursive: true })
+await buildAndWrite({
+  entryPoints: [resolve(ROOT, 'src/remote-app/main.tsx')],
+  bundle: true,
+  platform: 'browser',
+  target: 'es2020',
+  format: 'iife',
+  outfile: join(OUT_REMOTE_DIR, 'app.js'),
+  jsx: 'automatic',
+  minify: true,
+  define: { 'process.env.NODE_ENV': '"production"' },
+  tsconfigRaw,
+  logLevel: 'info',
+})
+for (const asset of ['index.html', 'app.css', 'favicon.svg']) {
+  cpSync(resolve(ROOT, 'src/remote-app', asset), join(OUT_REMOTE_DIR, asset))
+}
 
 console.log('\n✅ 构建完成')
 console.log('启动: cd apps/lmcode-desktop && npx electron .')

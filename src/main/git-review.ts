@@ -16,6 +16,9 @@ const GIT_COMMAND_TIMEOUT_MS = 15_000
 const GIT_OUTPUT_LIMIT_BYTES = 8 * 1024 * 1024
 const DIFF_PREVIEW_LIMIT_CHARS = 1_000_000
 const UNTRACKED_PREVIEW_LIMIT_LINES = 5_000
+// Untracked files are read fully into memory to build their preview patch, so
+// refuse anything beyond this size up front instead of buffering it first.
+export const UNTRACKED_PREVIEW_LIMIT_BYTES = 8 * 1024 * 1024
 
 export interface GitCommandResult {
   readonly ok: boolean
@@ -224,6 +227,14 @@ async function createUntrackedPatch(root: string, filePath: string): Promise<Git
       kind: 'untracked',
       patch: `Symbolic link ${displayPath(filePath)} is untracked`,
       truncated: false,
+    }
+  }
+
+  if (stat.size > UNTRACKED_PREVIEW_LIMIT_BYTES) {
+    return {
+      kind: 'untracked',
+      patch: `File ${displayPath(filePath)} is untracked and too large to preview (${stat.size} bytes)`,
+      truncated: true,
     }
   }
 
@@ -476,20 +487,30 @@ async function trashWorkingTreeEntry(
   trashItem: TrashItem,
 ): Promise<void> {
   const absolutePath = resolveWorktreeEntry(root, filePath)
-  const exists = await fs.lstat(absolutePath).then(() => true, () => false)
-  if (exists) await trashItem(absolutePath)
+  const stat = await fs.lstat(absolutePath).then(
+    (value) => value,
+    () => undefined,
+  )
+  if (stat === undefined) return
+  if (stat.isSymbolicLink()) {
+    const realPath = await fs.realpath(absolutePath).catch(() => undefined)
+    if (realPath !== undefined) {
+      const realRoot = await fs.realpath(root)
+      const realRelative = path.relative(realRoot, realPath)
+      if (realRelative.startsWith('..') || path.isAbsolute(realRelative)) {
+        throw new Error('拒绝操作 Git 工作区之外的文件')
+      }
+    }
+  }
+  await trashItem(absolutePath)
 }
 
-export async function discardGitFileChanges(
-  workDir: string,
-  filePath: string,
+async function discardResolvedChange(
+  root: string,
+  change: GitFileChange,
   scope: GitDiscardScope,
   trashItem: TrashItem,
 ): Promise<void> {
-  if (scope !== 'unstaged' && scope !== 'all') {
-    throw new Error('无效的 Git 撤销范围')
-  }
-  const { root, change } = await resolveChange(workDir, filePath)
   const paths = change.originalPath ? [change.path, change.originalPath] : [change.path]
 
   if (change.kind === 'untracked') {
@@ -532,6 +553,19 @@ export async function discardGitFileChanges(
   if (!result.ok) throw new Error(userFacingGitError(result))
 }
 
+export async function discardGitFileChanges(
+  workDir: string,
+  filePath: string,
+  scope: GitDiscardScope,
+  trashItem: TrashItem,
+): Promise<void> {
+  if (scope !== 'unstaged' && scope !== 'all') {
+    throw new Error('无效的 Git 撤销范围')
+  }
+  const { root, change } = await resolveChange(workDir, filePath)
+  await discardResolvedChange(root, change, scope, trashItem)
+}
+
 export async function discardAllGitChanges(
   workDir: string,
   trashItem: TrashItem,
@@ -540,11 +574,8 @@ export async function discardAllGitChanges(
   if (!snapshot.isRepository || !snapshot.root) {
     throw new Error(snapshot.error || '当前项目不是 Git 仓库')
   }
-  const paths = snapshot.changes.map((change) => change.path)
-  for (const filePath of paths) {
-    const current = await inspectGitRepository(workDir)
-    if (!current.changes.some((change) => change.path === filePath)) continue
-    await discardGitFileChanges(workDir, filePath, 'all', trashItem)
+  for (const change of snapshot.changes) {
+    await discardResolvedChange(snapshot.root, change, 'all', trashItem)
   }
 }
 

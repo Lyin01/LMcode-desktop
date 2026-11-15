@@ -2,6 +2,8 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { PromptInput } from '@lmcode-cli/lmcode-sdk'
+import { isUnsafeRemoteOrUncPath } from '../shared/open-path-guard.js'
+import { detectDocumentFormat, extractDocumentText } from './document/index.js'
 import {
   MAX_PROMPT_ATTACHMENTS,
   isDesktopPromptRequest,
@@ -17,8 +19,14 @@ export const TEXT_ATTACHMENT_LIMIT_BYTES = 256 * 1024
 export const IMAGE_ATTACHMENT_LIMIT_BYTES = 10 * 1024 * 1024
 
 /** Home-directory credential stores that must never enter a model prompt. */
-const SENSITIVE_HOME_DIRS = ['.ssh', '.gnupg', '.aws', '.azure', '.kube']
+const SENSITIVE_HOME_DIRS = ['.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker']
 const SENSITIVE_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx', '.kdbx'])
+const SENSITIVE_BASENAMES = new Set([
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
+  '.git-credentials',
+])
 
 function normalizeForCompare(p: string): string {
   const resolved = path.resolve(p)
@@ -31,13 +39,28 @@ interface ResolvedAttachmentFile {
   readonly sizeBytes: number
 }
 
-async function resolveAttachmentFile(filePath: string): Promise<ResolvedAttachmentFile> {
-  if (!filePath || filePath.includes('\0') || !path.isAbsolute(filePath)) {
+async function resolveAttachmentFile(
+  filePath: string,
+  credentialRoots: readonly string[],
+): Promise<ResolvedAttachmentFile> {
+  if (
+    !filePath ||
+    filePath.includes('\0') ||
+    !path.isAbsolute(filePath) ||
+    isUnsafeRemoteOrUncPath(filePath)
+  ) {
     throw new Error('附件路径无效')
   }
 
   const realPath = await fs.realpath(filePath).catch(() => filePath)
-  if (isSensitiveAttachmentPath(filePath) || isSensitiveAttachmentPath(realPath)) {
+  // Re-check the resolved target before any stat/open: a local symlink (or
+  // another path alias) must not smuggle a UNC share in, which would make the
+  // main process authenticate to `\\attacker\...` and leak NetNTLM.
+  if (isUnsafeRemoteOrUncPath(realPath)) throw new Error('附件路径无效')
+  if (
+    isSensitiveAttachmentPath(filePath, credentialRoots) ||
+    isSensitiveAttachmentPath(realPath, credentialRoots)
+  ) {
     throw new Error('出于安全考虑，不能附加此文件')
   }
 
@@ -148,17 +171,35 @@ async function readTextAttachmentFile(
  * keys into a model prompt. It is intentionally a denylist on top of the
  * explicit user file pick — not a full sandbox.
  */
-export function isSensitiveAttachmentPath(filePath: string): boolean {
+export function isSensitiveAttachmentPath(
+  filePath: string,
+  credentialRoots: readonly string[] = [],
+): boolean {
   const target = normalizeForCompare(filePath)
   const home = normalizeForCompare(os.homedir())
-  const base = path.basename(target)
+  const base = path.basename(target).toLowerCase()
 
-  // ~/.lmcode/config.toml (+ its *.bak backups) stores provider API keys;
-  // device_id identifies this install. The rest of ~/.lmcode (sessions,
-  // memory, logs) stays attachable on purpose.
-  const lmcodeDir = path.join(home, '.lmcode') + path.sep
-  if (target.startsWith(lmcodeDir)) {
-    if (base === 'device_id' || base.startsWith('config.toml')) return true
+  // Each runtime profile owns its own provider keys and device identity. The
+  // rest of those roots (sessions, memory, logs) stays attachable on purpose.
+  const protectedRoots = [path.join(home, '.lmcode'), ...credentialRoots]
+  for (const root of protectedRoots) {
+    if (root.trim().length === 0) continue
+    const normalizedRoot = normalizeForCompare(root)
+    const insideRoot =
+      target === normalizedRoot || target.startsWith(`${normalizedRoot}${path.sep}`)
+    if (!insideRoot) continue
+    // Credential stores that live directly under a profile root: the device
+    // identity, the provider config, MCP server env/headers, and the remote
+    // pairing token.
+    if (
+      base === 'device_id' ||
+      base.startsWith('config.toml') ||
+      base === 'mcp.json' ||
+      base === 'remote-config.json'
+    ) return true
+    // MCP OAuth tokens live in `<root>/credentials/mcp/`.
+    const relative = path.relative(normalizedRoot, target)
+    if (relative.split(path.sep)[0] === 'credentials') return true
   }
 
   for (const dir of SENSITIVE_HOME_DIRS) {
@@ -167,6 +208,8 @@ export function isSensitiveAttachmentPath(filePath: string): boolean {
 
   // Env files anywhere in the tree (.env, .env.local, .env.production, …).
   if (base === '.env' || base.startsWith('.env.')) return true
+  if (SENSITIVE_BASENAMES.has(base)) return true
+  if (base === 'hosts.yml' && /(?:^|[\\/])\.config[\\/]gh[\\/]/.test(target)) return true
 
   if (SENSITIVE_EXTENSIONS.has(path.extname(base))) return true
   if (base.includes('cookie')) return true
@@ -174,12 +217,18 @@ export function isSensitiveAttachmentPath(filePath: string): boolean {
   return false
 }
 
-export async function readTextAttachment(filePath: string): Promise<TextAttachment> {
-  return readTextAttachmentFile(await resolveAttachmentFile(filePath))
+export async function readTextAttachment(
+  filePath: string,
+  credentialRoots: readonly string[] = [],
+): Promise<TextAttachment> {
+  return readTextAttachmentFile(await resolveAttachmentFile(filePath, credentialRoots))
 }
 
-export async function readFileAttachment(filePath: string): Promise<FileAttachmentPreview> {
-  const file = await resolveAttachmentFile(filePath)
+export async function readFileAttachment(
+  filePath: string,
+  credentialRoots: readonly string[] = [],
+): Promise<FileAttachmentPreview> {
+  const file = await resolveAttachmentFile(filePath, credentialRoots)
   const handle = await fs.open(file.realPath, 'r')
   let header: Buffer
   try {
@@ -191,8 +240,40 @@ export async function readFileAttachment(filePath: string): Promise<FileAttachme
 
   const mimeType = detectSupportedImageMime(header)
   if (mimeType !== null) {
+    // Pre-check the size from stat so an oversized image is rejected before
+    // the whole file is pulled into memory (and base64-encoded on top).
+    if (file.sizeBytes > IMAGE_ATTACHMENT_LIMIT_BYTES) {
+      throw new Error('图片超过 10 MB 限制')
+    }
     const data = await fs.readFile(file.realPath)
     return imagePreviewFromData(file.name, data, mimeType)
+  }
+
+  // Excel / Word / PDF are binary containers, but the model only accepts
+  // text/image/video parts — so attach them as extracted text instead of
+  // rejecting them as binary payloads.
+  const document = detectDocumentFormat(file.name, header)
+  if (document !== null) {
+    if (document.kind === 'legacy') {
+      throw new Error('暂不支持旧版 Office 二进制格式（.doc / .xls / .ppt），请另存为 .docx / .xlsx 后重试')
+    }
+    if (document.kind === 'mismatch') {
+      throw new Error('文件内容与扩展名不一致，无法识别为文档')
+    }
+    const extracted = await extractDocumentText(
+      file.realPath,
+      document.format,
+      TEXT_ATTACHMENT_LIMIT_BYTES,
+    )
+    const preview: TextFileAttachmentPreview = {
+      kind: 'text',
+      name: file.name,
+      content: extracted.content,
+      sizeBytes: file.sizeBytes,
+      truncated: extracted.truncated,
+      sourceFormat: document.format,
+    }
+    return preview
   }
 
   const text = await readTextAttachmentFile(file)
@@ -204,7 +285,10 @@ export async function readFileAttachment(filePath: string): Promise<FileAttachme
   return preview
 }
 
-export async function buildDesktopPromptInput(value: unknown): Promise<PromptInput> {
+export async function buildDesktopPromptInput(
+  value: unknown,
+  credentialRoots: readonly string[] = [],
+): Promise<PromptInput> {
   if (!isDesktopPromptRequest(value)) throw new Error('消息附件参数无效')
   const request: DesktopPromptRequest = value
   if (request.attachments.length > MAX_PROMPT_ATTACHMENTS) {
@@ -222,7 +306,7 @@ export async function buildDesktopPromptInput(value: unknown): Promise<PromptInp
       const pathKey = normalizeForCompare(input.filePath)
       if (seenPaths.has(pathKey)) continue
       seenPaths.add(pathKey)
-      attachment = await readFileAttachment(input.filePath)
+      attachment = await readFileAttachment(input.filePath, credentialRoots)
       if (attachment.kind !== input.kind) {
         throw new Error(`附件“${attachment.name}”的类型已变化，请重新添加`)
       }

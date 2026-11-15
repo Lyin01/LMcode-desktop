@@ -8,27 +8,37 @@ import {
   Paperclip,
   Square,
   X,
-  Sparkles,
-  CheckCircle2,
-  ListChecks,
 } from 'lucide-react'
-import { useSessionStore } from '@/stores/session-store'
+import { isQueueDrainPaused, useSessionStore } from '@/stores/session-store'
 import { useSession } from '@/hooks/useSession'
 import { ModelSwitcher } from '@/components/ModelSwitcher'
 import { ThinkingSwitcher } from '@/components/ThinkingSwitcher'
+import { ProjectPicker } from '@/components/ProjectPicker'
 import { AttachmentStrip } from '@/components/AttachmentStrip'
-import { SlashCommandsDialog, type SlashCommand } from '@/components/SlashCommandsDialog'
+import { SlashCommandsDialog, SLASH_COMMANDS, type SlashCommand } from '@/components/SlashCommandsDialog'
 import { historyToMessages } from '@/lib/history'
+import { compactionNotice } from '@/lib/compaction-notice'
 import {
   buildDesktopReviewPrompt,
+  filterSlashCommands,
   parseDesktopSlashCommand,
+  shouldHandleSlashKeys,
+  slashCommandBlockedWhileStreaming,
 } from '@/lib/slash-command'
 import type { GoalSnapshotData } from '@lmcode-cli/lmcode-sdk'
 import { MAX_PROMPT_ATTACHMENTS, type FileAttachmentPreview } from '../../shared/file-types'
 import type { QueuedUserMessage, UserAttachment } from '@/types'
 import type { CommandPaletteRequest, ComposerDraftRequest } from '@/lib/menu-command'
 import { mergeComposerDraft } from '@/lib/composer-draft'
+import { isImeConfirmKey, noteCompositionEnd } from '@/lib/ime'
+import { filesFromClipboardData, shouldCaptureClipboardFiles } from '@/lib/clipboard-files'
+import {
+  clearComposerDraft,
+  getComposerDraft,
+  saveComposerDraft,
+} from '@/lib/composer-drafts'
 import { defaultPastedImageName } from '@/lib/pasted-image-name'
+import { fileToDataUrl } from '@/lib/file-to-data-url'
 
 interface ComposerProps {
   autoFocus?: boolean
@@ -56,6 +66,7 @@ const COMMAND_HELP = [
   '- `/mode`、`/config`：打开设置。',
   '- `/clear`：在当前项目中新建对话。',
   '- `/export`：导出当前会话。',
+  '- `/dream`：整理记忆库（合并重复、清理过期条目）。',
 ].join('\n')
 
 const EMPTY_QUEUED_MESSAGES: readonly QueuedUserMessage[] = []
@@ -65,23 +76,6 @@ function goalStatusText(goal: GoalSnapshotData | null): string {
   const remaining = goal.budget.remainingTokens
   const budget = remaining === null ? '' : ` · 剩余 ${remaining.toLocaleString()} tokens`
   return `🎯 **${goal.objective}**\n\n状态：${goal.status} · 已执行 ${goal.turnsUsed} 轮${budget}`
-}
-
-function fileToDataUrl(file: File): Promise<string> {
-  const result = Promise.withResolvers<string>()
-  const reader = new FileReader()
-  reader.addEventListener('load', () => {
-    if (typeof reader.result === 'string') result.resolve(reader.result)
-    else result.reject(new Error('无法读取剪贴板图片'))
-  }, { once: true })
-  reader.addEventListener('error', () => {
-    result.reject(reader.error ?? new Error('无法读取剪贴板图片'))
-  }, { once: true })
-  reader.addEventListener('abort', () => {
-    result.reject(new Error('剪贴板图片读取已取消'))
-  }, { once: true })
-  reader.readAsDataURL(file)
-  return result.promise
 }
 
 export function Composer({
@@ -94,9 +88,14 @@ export function Composer({
   onComposerDraftRequestConsumed,
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  /**
+   * Mirrors the textarea text. React detaches `textareaRef` while unmounting,
+   * before passive-effect cleanups run, so the draft save below must read this
+   * mirror instead of the (already null) DOM ref.
+   */
+  const draftTextRef = useRef('')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const currentSessionId = useSessionStore((s) => s.currentSessionId)
-  const streamStatus = useSessionStore((s) => s.streamStatus)
   const addMessageToSession = useSessionStore((s) => s.addMessageToSession)
   const setMessagesForSession = useSessionStore((s) => s.setMessagesForSession)
   const queuedMessages = useSessionStore((s) =>
@@ -157,11 +156,42 @@ export function Composer({
     ta.style.height = Math.min(ta.scrollHeight, 220) + 'px'
   }, [])
 
+  /** Writes the uncontrolled textarea and keeps the draft mirror in sync. */
+  const writeDraftText = useCallback((value: string): void => {
+    const ta = textareaRef.current
+    if (ta) ta.value = value
+    draftTextRef.current = value
+  }, [])
+
+  // Restore the per-session text draft. The textarea is uncontrolled and
+  // ChatPanel remounts the composer keyed by session id, so without this the
+  // unsent text would be silently discarded on every session switch.
+  useEffect(() => {
+    const ta = textareaRef.current
+    if (!ta || !currentSessionId) return
+    const draft = getComposerDraft(currentSessionId)
+    writeDraftText(draft)
+    setHasDraft(Boolean(draft.trim()))
+    autoGrow()
+  }, [currentSessionId, autoGrow, writeDraftText])
+
+  // Save the draft for the outgoing session before switching away or
+  // unmounting; the cleanup runs before the restore effect above re-runs.
+  // It reads the mirror: by cleanup time React has already detached the DOM
+  // ref, so `textareaRef.current` would always be null here.
+  useEffect(() => {
+    return () => {
+      if (currentSessionId) {
+        saveComposerDraft(currentSessionId, draftTextRef.current)
+      }
+    }
+  }, [currentSessionId])
+
   useEffect(() => {
     if (!commandPaletteRequest) return
     const textarea = textareaRef.current
     if (!textarea) return
-    textarea.value = '/'
+    writeDraftText('/')
     textarea.setSelectionRange(1, 1)
     setHasDraft(true)
     setSlashQuery('')
@@ -170,14 +200,14 @@ export function Composer({
     autoGrow()
     textarea.focus()
     onCommandPaletteRequestConsumed?.(commandPaletteRequest.nonce)
-  }, [autoGrow, commandPaletteRequest, onCommandPaletteRequestConsumed])
+  }, [autoGrow, commandPaletteRequest, onCommandPaletteRequestConsumed, writeDraftText])
 
   useEffect(() => {
     if (!composerDraftRequest) return
     const textarea = textareaRef.current
     if (!textarea) return
     const next = mergeComposerDraft(textarea.value, composerDraftRequest)
-    textarea.value = next
+    writeDraftText(next)
     textarea.setSelectionRange(next.length, next.length)
     setHasDraft(Boolean(next.trim()))
     setShowSlash(false)
@@ -186,7 +216,7 @@ export function Composer({
     autoGrow()
     textarea.focus()
     onComposerDraftRequestConsumed?.(composerDraftRequest.nonce)
-  }, [autoGrow, composerDraftRequest, onComposerDraftRequestConsumed])
+  }, [autoGrow, composerDraftRequest, onComposerDraftRequestConsumed, writeDraftText])
 
   // ── Attach a file (shared by drop + file picker) ───────────────────
   const removeAttachment = useCallback((id: string) => {
@@ -237,6 +267,7 @@ export function Composer({
           sizeBytes: preview.sizeBytes,
           truncated: preview.kind === 'text' ? preview.truncated : false,
           previewUrl: preview.kind === 'image' ? preview.dataUrl : undefined,
+          sourceFormat: preview.kind === 'text' ? preview.sourceFormat : undefined,
         }
         const current = attachmentsRef.current
         const isDuplicate = filePath
@@ -312,16 +343,9 @@ export function Composer({
 
   const handlePaste = useCallback(
     (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-      let files = Array.from(event.clipboardData.files)
-      if (files.length === 0) {
-        // Some clipboard sources expose image data only through items.
-        files = Array.from(event.clipboardData.items)
-          .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
-          .map((item) => item.getAsFile())
-          .filter((file): file is File => file !== null)
-      }
+      const files = filesFromClipboardData(event.clipboardData)
       if (files.length === 0) return
-      if (!event.clipboardData.getData('text/plain')) event.preventDefault()
+      if (shouldCaptureClipboardFiles(event.clipboardData)) event.preventDefault()
       void (async () => {
         for (const file of files.slice(0, MAX_PROMPT_ATTACHMENTS)) {
           await attachFile(file)
@@ -374,6 +398,10 @@ export function Composer({
       const command = parseDesktopSlashCommand(input)
       if (command === null) return false
       if (!currentSessionId) return true
+      if (isStreaming && slashCommandBlockedWhileStreaming(command.kind)) {
+        showNotice('请先停止当前生成再执行该命令。', 'error')
+        return true
+      }
 
       try {
         switch (command.kind) {
@@ -429,11 +457,18 @@ export function Composer({
             await window.lmcodeAPI.setPlanMode(currentSessionId, command.enabled)
             showNotice(command.enabled ? '规划模式已开启。' : '规划模式已关闭。')
             break
-          case 'compact':
+          case 'compact': {
             showNotice('正在压缩当前会话上下文…')
-            await window.lmcodeAPI.compactSession(currentSessionId, command.instruction)
-            showNotice('上下文压缩完成。')
+            // The main process only resolves this once the session reports the
+            // real outcome, so the notice never claims a false completion.
+            const outcome = await window.lmcodeAPI.compactSession(
+              currentSessionId,
+              command.instruction,
+            )
+            const notice = compactionNotice(outcome)
+            showNotice(notice.content, notice.variant)
             break
+          }
           case 'revoke': {
             await window.lmcodeAPI.undoHistory(currentSessionId, command.count)
             const history = await window.lmcodeAPI.getSessionHistory(currentSessionId)
@@ -467,6 +502,10 @@ export function Composer({
             showNotice(`会话已导出到：\n\n\`${zipPath}\``)
             break
           }
+          case 'dream':
+            await window.lmcodeAPI.activateSkill(currentSessionId, 'dream')
+            showNotice('已开始整理记忆库，Agent 会在对话中给出整理方案。')
+            break
           case 'help':
             showNotice(COMMAND_HELP)
             break
@@ -480,6 +519,7 @@ export function Composer({
     [
       createSession,
       currentSessionId,
+      isStreaming,
       onOpenGitReview,
       onOpenSettings,
       sendMessage,
@@ -499,7 +539,7 @@ export function Composer({
       setAttachmentError('斜杠命令不能携带附件，请先移除附件或发送普通消息')
       return
     }
-    ta.value = ''
+    writeDraftText('')
     ta.style.height = 'auto'
     setHasDraft(false)
     setShowSlash(false)
@@ -507,6 +547,7 @@ export function Composer({
     setAttachmentError(null)
     attachmentsRef.current = []
     setAttachments([])
+    if (currentSessionId) clearComposerDraft(currentSessionId)
     if (text.trim().startsWith('/')) {
       void executeSlashCommand(text)
     } else if (isStreaming && delivery === 'steer') {
@@ -518,6 +559,7 @@ export function Composer({
     }
   }, [
     attachmentLoadCount,
+    currentSessionId,
     executeSlashCommand,
     isStreaming,
     queueMessage,
@@ -525,16 +567,25 @@ export function Composer({
     steerMessage,
   ])
 
+  // Match count the slash dialog will show; with zero matches the dialog
+  // renders nothing, so the composer must not swallow navigation keys.
+  const slashMatchCount = showSlash
+    ? filterSlashCommands(SLASH_COMMANDS, slashQuery).length
+    : 0
+
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (showSlash) {
-        if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Tab') {
-          e.preventDefault()
-          return
-        }
-        if (e.key === 'Enter' && !e.shiftKey) {
-          e.preventDefault()
-          return
+        if (shouldHandleSlashKeys(showSlash, slashMatchCount)) {
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Tab') {
+            e.preventDefault()
+            return
+          }
+          if (e.key === 'Enter' && !e.shiftKey) {
+            if (isImeConfirmKey(e)) return
+            e.preventDefault()
+            return
+          }
         }
         if (e.key === 'Escape') {
           e.preventDefault()
@@ -552,16 +603,18 @@ export function Composer({
         }
       }
       if (e.key === 'Enter' && !e.shiftKey) {
+        if (isImeConfirmKey(e)) return
         e.preventDefault()
         handleSend(isStreaming && (e.ctrlKey || e.metaKey) ? 'steer' : 'default')
       }
     },
-    [handleSend, isStreaming, showSlash],
+    [handleSend, isStreaming, showSlash, slashMatchCount],
   )
 
   const handleInput = useCallback(() => {
     const ta = textareaRef.current
     if (!ta) return
+    draftTextRef.current = ta.value
     setHasDraft(Boolean(ta.value.trim()))
     autoGrow()
     detectSlashCommand(ta.value, ta.selectionStart)
@@ -572,7 +625,7 @@ export function Composer({
     if (!ta) return
     setShowSlash(false)
     setSlashQuery('')
-    ta.value = command.insertText ?? ''
+    writeDraftText(command.insertText ?? '')
     setHasDraft(Boolean(command.insertText?.trim()))
     if (command.insertText) {
       ta.setSelectionRange(command.insertText.length, command.insertText.length)
@@ -589,25 +642,6 @@ export function Composer({
     setSlashQuery('')
     textareaRef.current?.focus()
   }, [])
-
-  const messages = useSessionStore((s) => s.messages)
-  const hasHistory = messages.length > 0
-  const lastMessage = hasHistory ? messages[messages.length - 1] : undefined
-  const showQuickActions = !isStreaming && hasHistory && lastMessage?.role === 'assistant' && !hasDraft
-
-  const sendQuickAction = useCallback(
-    (textToSend: string) => {
-      if (isStreaming) return
-      const ta = textareaRef.current
-      if (ta) {
-        ta.value = ''
-        ta.style.height = 'auto'
-      }
-      setHasDraft(false)
-      void sendMessage(textToSend, [])
-    },
-    [isStreaming, sendMessage],
-  )
 
   const canSend = hasDraft || attachments.length > 0
   const isAttaching = attachmentLoadCount > 0
@@ -646,7 +680,11 @@ export function Composer({
           <div className="flex items-center gap-1.5 border-b border-[var(--lm-border)] px-3 py-1.5 text-[10px] font-medium text-[var(--lm-text-muted)]">
             <ArrowDown size={11} />
             待发送队列 · {queuedMessages.length}
-            <span className="ml-auto font-normal">回合结束后自动发送</span>
+            <span className="ml-auto font-normal">
+              {currentSessionId && isQueueDrainPaused(currentSessionId)
+                ? '已停止，发送或再排队后继续'
+                : '回合结束后自动发送'}
+            </span>
           </div>
           <div className="max-h-32 overflow-y-auto">
             {queuedMessages.map((message, index) => (
@@ -712,40 +750,10 @@ export function Composer({
         </div>
       )}
 
-      {/* Smart Quick Action Chips */}
-      {showQuickActions && (
-        <div className="mb-2 flex flex-wrap items-center gap-1.5 px-1 animate-fade-in">
-          <button
-            type="button"
-            onClick={() => sendQuickAction('请继续自主推进并完成所有未尽步骤，直到整个任务全部闭环。')}
-            className="flex items-center gap-1 rounded-full border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] px-2.5 py-1 text-[11px] text-[var(--lm-text-secondary)] shadow-xs transition-colors hover:border-[var(--lm-accent)] hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
-            title="让 Agent 继续执行未完成的任务"
-          >
-            <Sparkles size={12} className="text-[var(--lm-accent-text)]" />
-            <span>继续闭环完成</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => sendQuickAction('请运行项目的自动化测试套件、构建命令或类型检查，验证当前修改是否全部通过。')}
-            className="flex items-center gap-1 rounded-full border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] px-2.5 py-1 text-[11px] text-[var(--lm-text-secondary)] shadow-xs transition-colors hover:border-[var(--lm-accent)] hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
-            title="验证代码修改"
-          >
-            <CheckCircle2 size={12} className="text-[var(--lm-success)]" />
-            <span>运行测试与验证</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => sendQuickAction('请逐项对照我最初提出的所有要求和验收条件，检查确认是否已 100% 达成。')}
-            className="flex items-center gap-1 rounded-full border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] px-2.5 py-1 text-[11px] text-[var(--lm-text-secondary)] shadow-xs transition-colors hover:border-[var(--lm-accent)] hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
-            title="对照原始要求逐项核对"
-          >
-            <ListChecks size={12} className="text-[var(--lm-warning)]" />
-            <span>对照需求复核</span>
-          </button>
-        </div>
-      )}
-
-      <div className="rounded-[20px] border border-[var(--lm-border-strong)] bg-[var(--lm-bg-surface)] shadow-[var(--lm-shadow-soft)] transition-colors focus-within:border-[var(--lm-accent)]">
+      <div
+        data-ui="composer"
+        className="rounded-[12px] border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] shadow-[var(--lm-shadow-composer)] transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--lm-border-strong)]"
+      >
         {attachments.length > 0 && (
           <div className="px-3 pt-3">
             <AttachmentStrip attachments={attachments} onRemove={removeAttachment} />
@@ -763,16 +771,18 @@ export function Composer({
         )}
         <textarea
           ref={textareaRef}
+          data-lm-composer="true"
           onInput={handleInput}
           onKeyDown={handleKeyDown}
+          onCompositionEnd={noteCompositionEnd}
           onPaste={handlePaste}
           placeholder={
             isStreaming
               ? '继续输入…（Enter 排队，Ctrl+Enter 立即转向）'
-              : '给 LMCODE 发消息…（可粘贴截图，/ 查看命令）'
+              : '给 LMCODE 发消息…（可粘贴截图或文件，/ 查看命令）'
           }
           rows={1}
-          className="block max-h-[220px] w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-[var(--lm-text-primary)] placeholder-[var(--lm-text-muted)] outline-none"
+          className="block max-h-[220px] w-full resize-none bg-transparent px-4 pt-3.5 pb-2.5 text-[16px] leading-[1.55] text-[var(--lm-text-primary)] placeholder-[var(--lm-text-muted)] outline-none"
         />
 
         {/* Toolbar */}
@@ -781,21 +791,16 @@ export function Composer({
             type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={isAttaching || attachments.length >= MAX_PROMPT_ATTACHMENTS}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-secondary)]"
-            title="附加文本文件或图片"
-            aria-label="附加文本文件或图片"
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-secondary)]"
+            title="附加文件（文本、图片、Excel、Word、PDF）"
+            aria-label="附加文件（文本、图片、Excel、Word、PDF）"
           >
-            <Paperclip size={17} />
+            <Paperclip size={16} />
           </button>
 
+          <ProjectPicker display="name" />
           <ModelSwitcher open={modelMenuOpen} onOpenChange={setModelMenuOpen} />
           <ThinkingSwitcher />
-
-          {streamStatus && (
-            <span className="lm-pulse ml-1 truncate text-[11px] text-[var(--lm-text-muted)]">
-              {streamStatus}
-            </span>
-          )}
 
           <div className="flex-1" />
 
@@ -808,7 +813,7 @@ export function Composer({
                 type="button"
                 onClick={() => handleSend()}
                 disabled={!canSend || isAttaching}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--lm-accent)] text-[var(--lm-accent-fg)] transition-colors hover:bg-[var(--lm-accent-hover)] disabled:opacity-30"
+                className="flex h-[34px] w-[34px] items-center justify-center rounded-full bg-[var(--lm-accent)] text-[var(--lm-accent-fg)] transition-colors duration-150 hover:bg-[var(--lm-accent-hover)] disabled:bg-[var(--lm-bg-active)] disabled:text-[var(--lm-text-muted)]"
                 title="加入待发送队列"
                 aria-label="加入待发送队列"
               >
@@ -817,7 +822,7 @@ export function Composer({
               <button
                 type="button"
                 onClick={cancel}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--lm-bg-active)] text-[var(--lm-text-secondary)] transition-colors hover:bg-[var(--lm-error)] hover:text-white"
+                className="flex h-[34px] w-[34px] items-center justify-center rounded-full bg-[var(--lm-bg-active)] text-[var(--lm-text-secondary)] transition-colors duration-150 hover:bg-[var(--lm-error)] hover:text-white"
                 title="停止"
                 aria-label="停止生成"
               >
@@ -829,7 +834,7 @@ export function Composer({
               type="button"
               onClick={() => handleSend()}
               disabled={!canSend || isAttaching}
-              className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--lm-accent)] text-[var(--lm-accent-fg)] transition-colors hover:bg-[var(--lm-accent-hover)] disabled:opacity-40"
+              className="flex h-[34px] w-[34px] items-center justify-center rounded-full bg-[var(--lm-accent)] text-[var(--lm-accent-fg)] transition-colors duration-150 hover:bg-[var(--lm-accent-hover)] disabled:bg-[var(--lm-bg-active)] disabled:text-[var(--lm-text-muted)]"
               title="发送"
               aria-label="发送消息"
             >
